@@ -1,4 +1,9 @@
-import { allCatalogEntries, findCatalogEntry, type CatalogEntry } from "./chain-catalog";
+import {
+  allCatalogEntries,
+  findCatalogEntry,
+  getCustomCatalogEntries,
+  type CatalogEntry,
+} from "./chain-catalog";
 
 /**
  * REST failover over the endpoints a catalog entry lists.
@@ -55,16 +60,55 @@ export function forgetWorkingEndpoints(): void {
   working.clear();
 }
 
-/** The entry and base that `url` points under, if it is a catalog endpoint. */
-function locate(url: string): { entry: CatalogEntry; base: string; path: string } | null {
-  for (const entry of allCatalogEntries()) {
-    for (const base of restBasesOf(entry)) {
-      if (url === base || url.startsWith(`${base}/`) || url.startsWith(`${base}?`)) {
-        return { entry, base, path: url.slice(base.length) };
-      }
+/**
+ * Each REST base of the entries that can fail over, with the entries that list
+ * it. An entry with a single endpoint (every chain a dApp adds) has nothing to
+ * fail over to, and a retired one is never read, so neither is listed.
+ */
+function buildRestIndex(entries: readonly CatalogEntry[]): Map<string, CatalogEntry[]> {
+  const index = new Map<string, CatalogEntry[]>();
+  for (const entry of entries) {
+    if (entry.status === "killed") continue;
+    const bases = restBasesOf(entry);
+    if (bases.length < 2) continue;
+    for (const base of bases) {
+      const owners = index.get(base) ?? [];
+      if (!owners.some((owner) => owner.chainId === entry.chainId)) owners.push(entry);
+      index.set(base, owners);
     }
   }
-  return null;
+  return index;
+}
+
+/** Rebuilt when the custom entries change; the built-in catalog does not. */
+let indexedCustom: readonly CatalogEntry[] | null = null;
+let restIndex = new Map<string, CatalogEntry[]>();
+
+function currentRestIndex(): Map<string, CatalogEntry[]> {
+  const custom = getCustomCatalogEntries();
+  if (custom !== indexedCustom) {
+    restIndex = buildRestIndex(allCatalogEntries());
+    indexedCustom = custom;
+  }
+  return restIndex;
+}
+
+/**
+ * The entry and base that `url` points under, if it can fail over. The longest
+ * listed base the URL starts with decides. A base that two chains list gives
+ * null: the URL does not say which chain it reads, and failing over to the
+ * other chain's nodes would answer for the wrong network.
+ */
+function locate(url: string): { entry: CatalogEntry; base: string; path: string } | null {
+  const index = currentRestIndex();
+  let found: string | null = null;
+  for (const base of index.keys()) {
+    if (url !== base && !url.startsWith(`${base}/`) && !url.startsWith(`${base}?`)) continue;
+    if (found === null || base.length > found.length) found = base;
+  }
+  const owners = found === null ? undefined : index.get(found);
+  if (found === null || owners?.length !== 1) return null;
+  return { entry: owners[0], base: found, path: url.slice(found.length) };
 }
 
 async function attempt(

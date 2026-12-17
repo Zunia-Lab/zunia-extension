@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { setCustomCatalogEntries, type CatalogEntry } from "../chain-catalog";
-import { failoverFetch, forgetWorkingEndpoints, isRetiredChain, orderedRestBases } from "../endpoints";
+import { CHAIN_CATALOG, setCustomCatalogEntries, type CatalogEntry } from "../chain-catalog";
+import { failoverFetch, forgetWorkingEndpoints, isRetiredChain, orderedRestBases, restBasesOf } from "../endpoints";
 
 const entry: CatalogEntry = {
   chainId: "test-failover-1",
@@ -86,6 +86,61 @@ describe("failoverFetch", () => {
     vi.stubGlobal("fetch", async (url: string) => (calls.push(url), respond(200)));
     await failoverFetch("https://elsewhere.example/p");
     expect(calls).toEqual(["https://elsewhere.example/p"]);
+  });
+
+  it("reads a base two chains list as is: the URL does not say which chain it reads", async () => {
+    setCustomCatalogEntries([
+      { ...entry, chainId: "one-1", rest: "https://shared.example/", restFallbacks: ["https://one.example"] },
+      { ...entry, chainId: "two-1", rest: "https://shared.example", restFallbacks: ["https://two.example"] },
+    ]);
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => (calls.push(url), respond(503)));
+    expect((await failoverFetch("https://shared.example/cosmos/x")).status).toBe(503);
+    expect(calls).toEqual(["https://shared.example/cosmos/x"]);
+  });
+
+  it("lets the longest listed base decide", async () => {
+    setCustomCatalogEntries([
+      { ...entry, chainId: "host-1", rest: "https://node.example", restFallbacks: ["https://host.example"] },
+      { ...entry, chainId: "path-1", rest: "https://node.example/path", restFallbacks: ["https://path.example"] },
+    ]);
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      calls.push(url);
+      return url.startsWith("https://node.example") ? respond(503) : respond(200);
+    });
+    await failoverFetch("https://node.example/path/cosmos/x");
+    expect(calls).toEqual(["https://node.example/path/cosmos/x", "https://path.example/cosmos/x"]);
+  });
+
+  it("keeps failing a chain over when a dApp adds another chain on the same endpoint", async () => {
+    setCustomCatalogEntries([entry, { ...entry, chainId: "copy-1", restFallbacks: [] }]);
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      calls.push(url);
+      return url.startsWith("https://a.example") ? respond(503) : respond(200);
+    });
+    expect((await failoverFetch("https://a.example/cosmos/x")).status).toBe(200);
+    expect(calls).toEqual(["https://a.example/cosmos/x", "https://b.example/cosmos/x"]);
+  });
+
+  it("never fails a built-in chain over to another chain's nodes", async () => {
+    setCustomCatalogEntries([]);
+    for (const chain of CHAIN_CATALOG) {
+      if (chain.status === "killed") continue;
+      const own = restBasesOf(chain);
+      for (const base of own) {
+        const calls: string[] = [];
+        vi.stubGlobal("fetch", async (url: string) => {
+          calls.push(url);
+          throw new TypeError("down");
+        });
+        await failoverFetch(`${base}/cosmos/x`, {}, 5).catch(() => undefined);
+        for (const call of calls) {
+          expect(own.some((b) => call === `${b}/cosmos/x`), `${call} for ${chain.chainId}`).toBe(true);
+        }
+      }
+    }
   });
 
   it("reports retired chains", () => {
