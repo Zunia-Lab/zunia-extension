@@ -133,6 +133,17 @@ export function IconInfo(props: SVGProps<SVGSVGElement>) {
   );
 }
 
+/** Warning triangle, the shape of the UI kit's warning callout. */
+export function IconWarning(props: SVGProps<SVGSVGElement>) {
+  return (
+    <IconBase {...props}>
+      <path d="M12 3.5 21.5 20h-19L12 3.5Z" />
+      <path d="M12 10v4" />
+      <path d="M12 17h.01" />
+    </IconBase>
+  );
+}
+
 export function IconBell(props: SVGProps<SVGSVGElement>) {
   return (
     <IconBase {...props}>
