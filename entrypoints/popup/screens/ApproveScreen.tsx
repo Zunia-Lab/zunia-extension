@@ -7,14 +7,13 @@ import {
   PasswordInput,
   ScreenScaffold,
   SectionLabel,
-  Segmented,
   cn,
   truncateAddress,
 } from "@zunialab/ui";
 import { SIGNING_KINDS, type ApprovalRequest } from "../../../lib/approvals";
 import type { CustomChainDraft } from "../../../lib/chain-draft";
 import { exactCoinText } from "../../../lib/chain-queries";
-import type { FeeChoice, FeeTier } from "../../../lib/fee-tiers";
+import type { FeeChoice } from "../../../lib/fee-tiers";
 import { assessOrigin } from "../../../lib/origin-risk";
 import type { SessionStatus } from "../../../lib/session";
 import type { SignInMessage } from "../../../lib/sign-in";
@@ -22,7 +21,8 @@ import type { SignSafetySummary } from "../../../lib/signing";
 import { findCatalogEntry } from "../../../lib/chain-catalog";
 import { sendToBackground } from "../../../lib/popup-client";
 import { IconCheck, IconGlobe, IconShield } from "./icons";
-import { RawTxDisclosure, ReviewDisclosure } from "../components/TxReview";
+import { RawTxDisclosure } from "../components/TxReview";
+import { FeeRow, MessageLine, SignTxBody, WarningLines, type FeePick } from "../components/ApprovalParts";
 
 function summaryFrom(approval: ApprovalRequest): SignSafetySummary | null {
   const detail = approval.detail as { summary?: SignSafetySummary } | undefined;
@@ -94,22 +94,6 @@ function useSecondsLeft(expiresAt: number | undefined): number | null {
   if (!expiresAt) return null;
   return Math.max(0, Math.round((expiresAt - now) / 1000));
 }
-
-type FeePick = FeeTier | "site";
-
-const FEE_OPTIONS: { value: FeePick; label: string }[] = [
-  { value: "site", label: "Site" },
-  { value: "low", label: "Low" },
-  { value: "average", label: "Medium" },
-  { value: "high", label: "High" },
-];
-
-const FEE_HINT: Record<FeePick, string> = {
-  site: "The fee this site set.",
-  low: "Cheapest. A busy network can refuse it.",
-  average: "The network's usual price.",
-  high: "Pays extra to get through a busy network.",
-};
 
 function feeChoiceFrom(approval: ApprovalRequest): FeeChoice | null {
   return (approval.detail as { feeChoice?: FeeChoice } | undefined)?.feeChoice ?? null;
@@ -225,19 +209,7 @@ function ConnectBody({
       {local ? (
         <p className="mt-2 text-[11.5px] text-fg-dim">Running on this computer.</p>
       ) : null}
-      {warnings.length > 0 ? (
-        <div className="mt-3 w-full text-left">
-          <Callout compact tone="warning" title="Check before approving">
-            <ul className="flex flex-col gap-0.5">
-              {warnings.map((warning) => (
-                <li key={warning} className="break-all leading-snug">
-                  {warning}
-                </li>
-              ))}
-            </ul>
-          </Callout>
-        </div>
-      ) : null}
+      <WarningLines warnings={warnings} className="mt-3 w-full" />
       <div className="mt-5 w-full rounded-[14px] border border-[var(--z-line)] bg-[var(--z-glass)] px-3.5 py-3 text-left">
         <div className="font-mono text-[9px] uppercase tracking-[0.14em] text-fg-dim">Account</div>
         <div className="mt-1 truncate text-[13.5px] font-medium text-fg">{accountName}</div>
@@ -285,19 +257,7 @@ function SignInBody({
         This proves you control the account below. Nothing is sent.
       </p>
       {local ? <p className="mt-2 text-[11.5px] text-fg-dim">Running on this computer.</p> : null}
-      {warnings.length > 0 ? (
-        <div className="mt-3 w-full text-left">
-          <Callout compact tone="warning" title="Check before approving">
-            <ul className="flex flex-col gap-0.5">
-              {warnings.map((warning) => (
-                <li key={warning} className="break-all leading-snug">
-                  {warning}
-                </li>
-              ))}
-            </ul>
-          </Callout>
-        </div>
-      ) : null}
+      <WarningLines warnings={warnings} className="mt-3 w-full" />
       <div className="mt-5 flex w-full flex-col gap-2.5 rounded-[14px] border border-[var(--z-line)] bg-[var(--z-glass)] px-3.5 py-3 text-left">
         <div>
           <div className="font-mono text-[9px] uppercase tracking-[0.14em] text-fg-dim">Account</div>
@@ -326,187 +286,6 @@ function SignInBody({
 function jsonFrom(approval: ApprovalRequest): string | null {
   const json = (approval.detail as { json?: unknown } | undefined)?.json;
   return typeof json === "string" && json.trim() ? json : null;
-}
-
-/** The transaction the site asks to sign, as JSON, folded like every review's raw transaction. */
-function TxJson({ json }: { json: string }) {
-  return <RawTxDisclosure json={json} />;
-}
-
-/** "Send 1 uosmo to osmo1..." splits so the address can wrap on its own line. */
-function splitRecipient(summary: string): { lead: string; address?: string } {
-  const at = summary.lastIndexOf(" to ");
-  if (at < 0) return { lead: summary };
-  const address = summary.slice(at + 4);
-  if (!/^[a-z0-9]{20,}$/.test(address)) return { lead: summary };
-  return { lead: summary.slice(0, at), address };
-}
-
-/**
- * The coins a message moves in words, under its raw summary and never in its
- * place: `= 12.34 USDC.n · Noble → on Osmosis · verified by channel`. The
- * worker writes these only for proven identities (lib/signing.ts), so an
- * unnamed or look-alike token shows its raw amount and denom alone.
- */
-function ResolvedLines({ lines, className }: { lines: readonly string[] | undefined; className?: string }) {
-  if (!lines || lines.length === 0) return null;
-  return (
-    <>
-      {lines.map((line, index) => (
-        <span
-          key={`${index}:${line}`}
-          className={cn("block leading-snug text-fg-muted [overflow-wrap:anywhere]", className)}
-        >
-          {line}
-        </span>
-      ))}
-    </>
-  );
-}
-
-/** A decoded signature: the action, who it pays, then the account. JSON stays closed. */
-function SignTxBody({
-  messages,
-  resolved,
-  accountName,
-  address,
-  fees,
-  feeChoice,
-  feePick,
-  onFeePick,
-  memo,
-  json,
-  local,
-  warnings,
-}: {
-  messages: SignSafetySummary["messages"];
-  /** Same order as `messages`; see {@link ResolvedLines}. */
-  resolved: SignSafetySummary["resolved"];
-  accountName: string;
-  address: string;
-  fees: Array<{ label: string; value: string }>;
-  feeChoice: FeeChoice | null;
-  feePick: FeePick;
-  onFeePick: (pick: FeePick) => void;
-  memo?: string;
-  json: string | null;
-  local: boolean;
-  warnings: string[];
-}) {
-  const single = messages.length === 1 ? messages[0] : null;
-  const split = single && !single.unknown ? splitRecipient(single.summary) : null;
-
-  return (
-    <div className="flex flex-col gap-3 pt-4">
-      {split ? (
-        <div>
-          <h1 className="text-[20px] font-medium leading-tight tracking-[-0.03em] text-fg [overflow-wrap:anywhere]">
-            {split.lead}
-          </h1>
-          <ResolvedLines lines={resolved?.[0]} className="mt-1.5 text-[12.5px]" />
-          {split.address ? (
-            <p className="mt-2 text-[13px] leading-relaxed text-fg-muted">
-              to{" "}
-              <span className="font-mono text-[12px] text-fg [overflow-wrap:anywhere]">{split.address}</span>
-            </p>
-          ) : null}
-        </div>
-      ) : (
-        <>
-          <h1 className="text-[18px] font-medium leading-tight tracking-[-0.03em] text-fg">
-            {messages.length > 0
-              ? `Approve ${messages.length} message${messages.length === 1 ? "" : "s"}`
-              : "Sign transaction"}
-          </h1>
-          {messages.length > 0 ? (
-            <ol className="flex flex-col gap-2">
-              {messages.map((message, i) => (
-                <li
-                  key={`${message.type}-${i}`}
-                  className={cn(
-                    "rounded-[14px] border px-3.5 py-2.5",
-                    message.unknown
-                      ? "border-[var(--z-danger-line)] bg-[var(--z-danger-fill)]"
-                      : "border-[var(--z-line)] bg-[var(--z-glass)]",
-                  )}
-                >
-                  <span className="block text-[13px] leading-snug text-fg [overflow-wrap:anywhere]">
-                    {message.summary}
-                  </span>
-                  <ResolvedLines lines={resolved?.[i]} className="mt-1 text-[11.5px]" />
-                  {message.type ? (
-                    <span className="mt-1 block truncate font-mono text-[10px] text-fg-dim">
-                      {message.type}
-                    </span>
-                  ) : null}
-                </li>
-              ))}
-            </ol>
-          ) : null}
-        </>
-      )}
-
-      <p className="text-[12.5px] leading-relaxed text-fg-muted">
-        The site submits this signature to the network.
-      </p>
-      {local ? <p className="text-[11.5px] text-fg-dim">Running on this computer.</p> : null}
-      {warnings.length > 0 ? (
-        <Callout compact tone="warning" title="Check before approving">
-          <ul className="flex flex-col gap-0.5">
-            {warnings.map((warning) => (
-              <li key={warning} className="break-all leading-snug">
-                {warning}
-              </li>
-            ))}
-          </ul>
-        </Callout>
-      ) : null}
-
-      <div className="flex flex-col gap-2.5 rounded-[14px] border border-[var(--z-line)] bg-[var(--z-glass)] px-3.5 py-3">
-        <div>
-          <div className="font-mono text-[9px] uppercase tracking-[0.14em] text-fg-dim">Account</div>
-          <div className="mt-1 truncate text-[13.5px] font-medium text-fg">{accountName}</div>
-          {address ? (
-            <div className="mt-0.5 font-mono text-[11px] text-fg-muted" title={address}>
-              {truncateAddress(address, 12, 8)}
-            </div>
-          ) : null}
-        </div>
-        {fees.map((fee) => (
-          <div
-            key={fee.label}
-            className="flex items-baseline justify-between gap-3 border-t border-[var(--z-line)] pt-2.5"
-          >
-            <span className="shrink-0 text-[12px] text-fg-dim">{fee.label}</span>
-            {/* A fee nothing names keeps its full denom, which must wrap, not spill. */}
-            <span className="min-w-0 text-right text-[12.5px] text-fg [overflow-wrap:anywhere]">
-              {fee.value}
-            </span>
-          </div>
-        ))}
-        {feeChoice ? (
-          <div className="flex flex-col gap-1.5 border-t border-[var(--z-line)] pt-2.5">
-            <Segmented<FeePick>
-              size="sm"
-              className="w-full"
-              options={FEE_OPTIONS}
-              value={feePick}
-              onChange={onFeePick}
-            />
-            <p className="text-[10.5px] leading-snug text-fg-dim">{FEE_HINT[feePick]}</p>
-          </div>
-        ) : null}
-      </div>
-
-      {address || memo ? (
-        <ReviewDisclosure title="Transaction details" hint={memo ? "account, memo" : "account"}>
-          {address ? <KeyValueRow label="Signs with" value={address} /> : null}
-          {memo ? <KeyValueRow label="Memo" value={memo} /> : null}
-        </ReviewDisclosure>
-      ) : null}
-      {json ? <TxJson json={json} /> : null}
-    </div>
-  );
 }
 
 function SuggestedChainDetails({ draft }: { draft: CustomChainDraft }) {
@@ -733,6 +512,7 @@ export function ApproveScreen({
     >
       {connecting ? (
         <ConnectBody
+          key={current.id}
           origin={current.origin}
           chainIds={current.chainIds}
           accountName={active?.name ?? "No account"}
@@ -746,6 +526,7 @@ export function ApproveScreen({
         />
       ) : signingIn && signIn ? (
         <SignInBody
+          key={current.id}
           origin={current.origin}
           network={findCatalogEntry(signIn.signIn.chainId)?.chainName ?? signIn.signIn.chainId}
           statement={signIn.signIn.statement}
@@ -762,14 +543,11 @@ export function ApproveScreen({
         />
       ) : signingTx && summary ? (
         <SignTxBody
+          key={current.id}
           messages={summary.messages}
           resolved={summary.resolved}
           accountName={active?.name ?? "No account"}
-          address={
-            active
-              ? truncateAddress(typeof signer === "string" ? signer : active.address, 10, 6)
-              : ""
-          }
+          signer={active ? (typeof signer === "string" ? signer : active.address) : ""}
           fees={feeRows}
           feeChoice={feeChoice}
           feePick={feePick}
@@ -780,7 +558,7 @@ export function ApproveScreen({
           warnings={restWarnings}
         />
       ) : (
-      <div className="flex flex-col gap-2.5 pt-3">
+      <div key={current.id} className="flex flex-col gap-2.5 pt-3">
         {suspicious ? (
           <Callout tone="danger" title="This site's address looks suspicious">
             <p className="break-all font-mono text-[10.5px]">{current.origin}</p>
@@ -831,47 +609,19 @@ export function ApproveScreen({
           </Callout>
         ) : null}
 
-        {restWarnings.length > 0 && !blocked ? (
-          <Callout compact tone="warning" title="Check before approving">
-            <ul className="flex flex-col gap-0.5">
-              {restWarnings.map((w) => (
-                <li key={w} className="break-all leading-snug">
-                  {w}
-                </li>
-              ))}
-            </ul>
-          </Callout>
-        ) : null}
+        {!blocked ? <WarningLines warnings={restWarnings} /> : null}
 
         {draft ? <SuggestedChainDetails draft={draft} /> : null}
 
         {summary && summary.messages.length > 0 ? (
-          <ol className="flex flex-col gap-2">
+          <ol className="m-0 flex list-none flex-col gap-1.5 p-0">
             {summary.messages.map((message, i) => (
-              <li
+              <MessageLine
                 key={`${message.type}-${i}`}
-                className={cn(
-                  "flex gap-2.5 rounded-[14px] border px-3 py-2.5",
-                  message.unknown
-                    ? "border-[var(--z-danger-line)] bg-[var(--z-danger-fill)]"
-                    : "border-[var(--z-line)] bg-[var(--z-glass)]",
-                )}
-              >
-                <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full border border-[var(--z-line)] font-mono text-[9px] text-fg-dim">
-                  {i + 1}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[12.5px] leading-snug text-fg [overflow-wrap:anywhere]">
-                    {message.summary}
-                  </span>
-                  <ResolvedLines lines={summary.resolved?.[i]} className="mt-1 text-[11.5px]" />
-                  {message.type ? (
-                    <span className="mt-1 block truncate font-mono text-[9.5px] text-fg-dim">
-                      {message.type}
-                    </span>
-                  ) : null}
-                </span>
-              </li>
+                message={message}
+                resolved={summary.resolved?.[i]}
+                index={summary.messages.length > 1 ? i : null}
+              />
             ))}
           </ol>
         ) : null}
@@ -887,7 +637,7 @@ export function ApproveScreen({
             </pre>
           </details>
         ) : null}
-        {txJson && !signIn ? <TxJson json={txJson} /> : null}
+        {txJson && !signIn ? <RawTxDisclosure json={txJson} /> : null}
 
         {current.kind === "signArbitrary" && !signIn ? (
           <div className="rounded-[14px] border border-[var(--z-line)] bg-[var(--z-glass)] px-3 py-2.5">
@@ -917,21 +667,21 @@ export function ApproveScreen({
                   : "No account"
               }
             />
-            {feeRows.map((fee) => (
-              <KeyValueRow key={fee.label} label={fee.label} value={fee.value} />
-            ))}
-            {feeChoice ? (
-              <div className="flex flex-col gap-1.5">
-                <Segmented<FeePick>
-                  size="sm"
-                  className="w-full"
-                  options={FEE_OPTIONS}
-                  value={feePick}
-                  onChange={setFeePick}
+            {feeRows.map((fee) =>
+              fee.label === "Fee" ? (
+                <FeeRow
+                  key={fee.label}
+                  look="plain"
+                  label={fee.label}
+                  value={fee.value}
+                  feeChoice={feeChoice}
+                  feePick={feePick}
+                  onFeePick={setFeePick}
                 />
-                <p className="text-[10.5px] leading-snug text-fg-dim">{FEE_HINT[feePick]}</p>
-              </div>
-            ) : null}
+              ) : (
+                <KeyValueRow key={fee.label} label={fee.label} value={fee.value} />
+              ),
+            )}
             {summary?.memo ? (
               <KeyValueRow label="Memo" value={summary.memo} />
             ) : null}
