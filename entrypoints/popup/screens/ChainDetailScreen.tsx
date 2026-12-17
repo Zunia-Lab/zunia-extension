@@ -593,6 +593,13 @@ export function ChainDetailScreen({
           />
         ) : null}
 
+        {balance?.retired ? (
+          <Callout tone="info" title="Network retired">
+            This network has been shut down, so Zunia no longer reads it. Your
+            address is still derived locally.
+          </Callout>
+        ) : null}
+
         {balance?.error ? (
           <Callout tone="warning" title="Could not reach this chain">
             {balance.error}. Your address is still derived locally. Open Deposit

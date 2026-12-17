@@ -1,0 +1,93 @@
+# Weekly refresh of the chain catalog's endpoints.
+#
+# Runs scripts/generate-chain-catalog.mjs with probes: every chain's REST and
+# RPC endpoints are checked (right chain id, latest block under two hours old),
+# dead ones are replaced from cosmos/chain-registry, fallbacks are refreshed
+# and chains that registry marks "killed" are flagged. The generator rewrites
+# the catalog in this repo, zunia-mobile and zunia-dashboard; a pull request is
+# opened (or updated) on chore/refresh-chain-endpoints in each repo that changed.
+#
+# Secret: ZUNIA_SYNC_TOKEN must be a fine-grained personal access token (or a
+# GitHub App token) with Contents: read and write and Pull requests: read and
+# write on zunia-extension, zunia-mobile, zunia-dashboard and
+# zunia-chain-registry (the last only needs read). It is used to check out the
+# sibling repositories, push the branch and open the pull requests. Nothing is
+# merged by this workflow.
+name: Refresh chain endpoints
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-chain-endpoints
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BRANCH: chore/refresh-chain-endpoints
+      GH_TOKEN: ${{ secrets.ZUNIA_SYNC_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.ZUNIA_SYNC_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: zunia-extension
+          token: ${{ secrets.ZUNIA_SYNC_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: Zunia-Lab/zunia-chain-registry
+          path: zunia-chain-registry
+          token: ${{ secrets.ZUNIA_SYNC_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: Zunia-Lab/zunia-mobile
+          path: zunia-mobile
+          token: ${{ secrets.ZUNIA_SYNC_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          repository: Zunia-Lab/zunia-dashboard
+          path: zunia-dashboard
+          token: ${{ secrets.ZUNIA_SYNC_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Probe endpoints and regenerate the catalogs
+        working-directory: zunia-extension
+        run: |
+          node scripts/generate-chain-catalog.mjs | tee "$RUNNER_TEMP/summary.txt"
+          (cd ../zunia-dashboard && node scripts/slim-chain-catalog.mjs)
+
+      - name: Open or update a pull request in each repo that changed
+        run: |
+          set -euo pipefail
+          git config --global user.name "zunia-sync"
+          git config --global user.email "zunia-sync@users.noreply.github.com"
+          summary="$(grep -E '^  (mainnet|testnet|primary)' "$RUNNER_TEMP/summary.txt" || true)"
+          for repo in zunia-extension zunia-mobile zunia-dashboard; do
+            cd "$GITHUB_WORKSPACE/$repo"
+            if [ -z "$(git status --porcelain)" ]; then
+              echo "$repo: no change"
+              continue
+            fi
+            git checkout -B "$BRANCH"
+            git add -A
+            git commit -m "chore: refresh chain endpoints"
+            git push --force origin "$BRANCH"
+            body="Weekly endpoint refresh from cosmos/chain-registry. Each chain's REST and RPC were probed (matching chain id, latest block under 2 hours old); dead primaries were replaced, fallbacks refreshed, and chains the registry marks killed were flagged.
+
+          $summary"
+            if gh pr view "$BRANCH" --repo "Zunia-Lab/$repo" --json state --jq .state 2>/dev/null | grep -q OPEN; then
+              gh pr edit "$BRANCH" --repo "Zunia-Lab/$repo" --body "$body"
+            else
+              gh pr create --repo "Zunia-Lab/$repo" --head "$BRANCH" --base main \
+                --title "chore: refresh chain endpoints" --body "$body"
+            fi
+          done

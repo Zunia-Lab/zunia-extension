@@ -2,6 +2,7 @@
  * End-to-end wallet write path: build amino doc → sign with kernel → broadcast.
  */
 
+import { failoverFetch } from "./endpoints";
 import {
   assembleAminoTxRaw,
   makeStdSignDoc,
@@ -91,11 +92,11 @@ async function walletPriceFor(chainId: string): Promise<{ denom: string; price: 
 }
 
 async function getJson(rest: string, path: string): Promise<unknown> {
-  const res = await fetch(`${rest}${path}`, {
-    credentials: "omit",
-    headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(10_000),
-  });
+  const res = await failoverFetch(
+    `${rest}${path}`,
+    { credentials: "omit", headers: { accept: "application/json" } },
+    10_000,
+  );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }

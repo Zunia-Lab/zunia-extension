@@ -12,6 +12,7 @@
  * only reads the chain and copies the identity onto the row.
  */
 
+import { failoverFetch } from "./endpoints";
 import {
   catalogIconFor,
   chainTicker,
@@ -111,6 +112,8 @@ export interface ChainBalance {
   tokens: TokenBalance[];
   /** Set when the endpoint was unreachable or returned garbage. */
   error?: string;
+  /** The network is shut down (cosmos/chain-registry "killed"); nothing was read. */
+  retired?: boolean;
   /**
    * Last good read, served because the latest one failed: why it failed. The
    * numbers are the ones read at {@link readAt}; a screen that cares says so,
@@ -307,19 +310,13 @@ class HttpError extends Error {
 }
 
 async function getJson(url: string): Promise<unknown> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      credentials: "omit",
-      headers: { accept: "application/json" },
-    });
-    if (!res.ok) throw new HttpError(res.status);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await failoverFetch(
+    url,
+    { credentials: "omit", headers: { accept: "application/json" } },
+    REQUEST_TIMEOUT_MS,
+  );
+  if (!res.ok) throw new HttpError(res.status);
+  return await res.json();
 }
 
 /**
@@ -843,6 +840,7 @@ async function fetchChainBalance(
     iconUrl,
     tokens: [],
   };
+  if (entry?.status === "killed") return { ...base, retired: true };
   const rest = entry?.rest?.replace(/\/$/, "");
   if (!rest) return { ...base, error: "No REST endpoint in the registry" };
 

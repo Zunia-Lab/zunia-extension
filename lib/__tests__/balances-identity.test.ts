@@ -743,6 +743,10 @@ describe("a slow or failing node", () => {
     vi.setSystemTime(new Date("2026-10-05T12:00:00Z"));
     const target = amendedWorld();
     const balances = await load(target);
+    // A failing node is asked on every endpoint the catalog lists for the chain.
+    const { findCatalogEntry } = await import("../chain-catalog");
+    const { restBasesOf } = await import("../endpoints");
+    const asks = restBasesOf(findCatalogEntry("injective-1")).length;
     const [first] = await balances.getChainBalances([account]);
     expect(tokenOf(first, amended)).toMatchObject({ decimals: 6, decimalsKnown: true });
     expect(metadataReads(target)).toBe(1);
@@ -753,15 +757,15 @@ describe("a slow or failing node", () => {
       url.pathname.includes("denoms_metadata") ? Promise.resolve(respond(503, { code: 14, message: "unavailable" })) : undefined;
     vi.setSystemTime(new Date("2026-10-05T12:31:00Z"));
     const [failed] = await balances.getChainBalances([account], { force: true });
-    expect(metadataReads(target)).toBe(2);
+    expect(metadataReads(target)).toBe(1 + asks);
     expect(tokenOf(failed, amended)).toMatchObject({ decimals: 6, decimalsKnown: true });
 
     // The failed read is not asked again for a minute, then it is.
     await balances.getChainBalances([account], { force: true });
-    expect(metadataReads(target)).toBe(2);
+    expect(metadataReads(target)).toBe(1 + asks);
     vi.setSystemTime(new Date("2026-10-05T12:32:01Z"));
     await balances.getChainBalances([account], { force: true });
-    expect(metadataReads(target)).toBe(3);
+    expect(metadataReads(target)).toBe(1 + 2 * asks);
   });
 
   it("ignores a record that belongs to another denom", async () => {

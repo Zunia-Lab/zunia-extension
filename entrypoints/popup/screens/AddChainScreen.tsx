@@ -51,7 +51,7 @@ const EMPTY: Draft = {
   gasPrice: "0.025",
 };
 
-const SORTED_CATALOG = sortCatalog(CHAIN_CATALOG);
+const SORTED_CATALOG = sortCatalog(CHAIN_CATALOG.filter((c) => c.status !== "killed"));
 
 function isHttps(value: string): boolean {
   try {

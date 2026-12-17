@@ -347,6 +347,8 @@ export function buyOptions(
   for (const option of sellOptions(chains, balances, osmosis)) add(option);
   for (const entry of allCatalogEntries()) {
     if ((entry.network === "testnet") !== testnet) continue;
+    // A retired network offers nothing to buy; coins already held stay via sellOptions.
+    if (entry.status === "killed") continue;
     addRow({ chainId: entry.chainId, denom: entry.coinMinimalDenom, amount: "0", held: false });
   }
   if (!testnet) {

@@ -7,6 +7,7 @@
  * state instead of failing.
  */
 
+import { failoverFetch, isRetiredChain } from "./endpoints";
 import {
   decodeBase64Utf8,
   extractPacketsFromTx,
@@ -196,19 +197,13 @@ export interface ActivityItem {
 }
 
 async function getJson(url: string): Promise<unknown> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      credentials: "omit",
-      headers: { accept: "application/json" },
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await failoverFetch(
+    url,
+    { credentials: "omit", headers: { accept: "application/json" } },
+    REQUEST_TIMEOUT_MS,
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return await res.json();
 }
 
 async function readsAllowed(): Promise<boolean> {
@@ -217,6 +212,8 @@ async function readsAllowed(): Promise<boolean> {
 }
 
 function restOf(chainId: string): string | null {
+  // A retired network is not read at all; callers treat null as "nothing to ask".
+  if (isRetiredChain(chainId)) return null;
   const rest = findCatalogEntry(chainId)?.rest?.replace(/\/$/, "");
   return rest || null;
 }

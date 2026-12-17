@@ -5,6 +5,7 @@
  * or a raw TxRaw Uint8Array. dApp `sendTx` remains unsupported on the provider.
  */
 
+import { failoverFetch, orderedRestBases } from "./endpoints";
 import { findCatalogEntry } from "./chain-catalog";
 import { hasLiveBalancePermission } from "./balances";
 import { getSettings } from "./settings";
@@ -43,7 +44,11 @@ export class BroadcastError extends Error {
 }
 
 export function restOf(chainId: string): string {
-  const rest = findCatalogEntry(chainId)?.rest?.replace(/\/$/, "");
+  // The endpoint that last answered, so a signed tx is not sent to a node
+  // already known dead. The POST itself is never retried elsewhere: a second
+  // node could accept a tx the first one already took.
+  const entry = findCatalogEntry(chainId);
+  const rest = entry ? orderedRestBases(entry)[0] : undefined;
   if (!rest) {
     throw new BroadcastError(`No REST endpoint configured for ${chainId}`);
   }
@@ -157,10 +162,11 @@ export async function waitForInclusion(
   let interval = 1_200;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`${rest}/cosmos/tx/v1beta1/txs/${hash}`, {
-        credentials: "omit",
-        headers: { accept: "application/json" },
-      });
+      const res = await failoverFetch(
+        `${rest}/cosmos/tx/v1beta1/txs/${hash}`,
+        { credentials: "omit", headers: { accept: "application/json" } },
+        REQUEST_TIMEOUT_MS,
+      );
       if (res.ok) {
         const body = (await res.json()) as Record<string, unknown>;
         const response =
@@ -233,13 +239,17 @@ async function readAccountPath(
   path: string,
 ): Promise<{ accountNumber: string; sequence: string } | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS * 2);
   try {
-    const res = await fetch(`${rest}${path}`, {
-      signal: controller.signal,
-      credentials: "omit",
-      headers: { accept: "application/json", "cache-control": "no-cache" },
-    });
+    const res = await failoverFetch(
+      `${rest}${path}`,
+      {
+        signal: controller.signal,
+        credentials: "omit",
+        headers: { accept: "application/json", "cache-control": "no-cache" },
+      },
+      REQUEST_TIMEOUT_MS,
+    );
     if (res.status === 404) return { accountNumber: "0", sequence: "0" };
     const body = (await res.json()) as Record<string, unknown>;
     if (!res.ok) {
