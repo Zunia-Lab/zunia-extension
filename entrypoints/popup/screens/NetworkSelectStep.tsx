@@ -86,6 +86,8 @@ export function NetworkSelectStep({
     const filtered = catalog.filter(
       (c) =>
         (filter === "all" || c.network === filter) &&
+        // Retired networks cannot be added; one already enabled stays so it can be turned off.
+        (c.status !== "killed" || selected.has(c.chainId)) &&
         matchesChainQuery(c, query),
     );
     // Keep currently enabled chains at the top so they stay reachable under

@@ -2,6 +2,7 @@ import { CHAIN_CATALOG } from "./chain-catalog.generated";
 import { catalogTicker } from "./token-identity";
 
 export type ChainNetwork = "mainnet" | "testnet";
+export type ChainStatus = "live" | "killed" | "unreachable";
 
 /** One bank denom from a chain's `currencies` list. */
 export interface CatalogCurrency {
@@ -53,6 +54,21 @@ export interface CatalogEntry {
   coinGeckoId?: string;
   rpc?: string;
   rest?: string;
+  /**
+   * Other live endpoints for the same chain, tried in order after `rest` /
+   * `rpc` fail (timeout, network error, HTTP 5xx). Chosen by the generator's
+   * health step; absent on custom chains and on a catalog built with
+   * `--no-probe`.
+   */
+  restFallbacks?: readonly string[];
+  rpcFallbacks?: readonly string[];
+  /**
+   * `killed`: cosmos/chain-registry says the network is shut down; nothing is
+   * read from it and pickers hide it. `unreachable`: no REST node answered
+   * when the catalog was built; still tried, may show an error. `live`
+   * otherwise. Absent on custom chains and on a catalog built with `--no-probe`.
+   */
+  status?: ChainStatus;
   /** Bundled asset served from the extension. */
   iconPath?: string;
   /** Registry-hosted fallback. */

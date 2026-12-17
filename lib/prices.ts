@@ -13,6 +13,7 @@
  * for it (SAF on Osmosis): that price carries its `source`.
  */
 
+import { failoverFetch } from "./endpoints";
 import { POOL_PRICE_SOURCES, type PoolPriceSource } from "../config/prices";
 import { findCatalogEntry } from "./chain-catalog";
 import { hasLiveBalancePermission } from "./balances";
@@ -231,19 +232,13 @@ async function fetchPoolQuote(
 }
 
 async function fetchJson(url: string): Promise<unknown> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      credentials: "omit",
-      headers: { accept: "application/json" },
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await failoverFetch(
+    url,
+    { credentials: "omit", headers: { accept: "application/json" } },
+    REQUEST_TIMEOUT_MS,
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return await res.json();
 }
 
 async function mapPool<T, R>(

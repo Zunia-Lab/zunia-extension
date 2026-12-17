@@ -11,18 +11,43 @@
  * two lookups replace the hand-maintained slug map that used to live in the
  * logo resolver.
  *
+ * Endpoint health: unless --no-probe is given, every chain's rest/rpc is probed
+ * (chain id must match, latest block under two hours old), with the
+ * cosmos/chain-registry addresses for the same chain id as replacements and
+ * fallbacks. Chains cosmos/chain-registry marks "killed" are emitted with
+ * status "killed". --no-probe keeps the zunia-chain-registry values untouched
+ * and emits no health fields.
+ *
  * Usage: node scripts/generate-chain-catalog.mjs [--registry ../zunia-chain-registry]
+ *          [--no-probe] [--chain-registry <local cosmos/chain-registry clone>]
  */
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import {
+  hostGate,
+  mapLimit,
+  probeRest,
+  probeRpc,
+  registryAddresses,
+  resolveChainEndpoints,
+} from "./lib/endpoint-health.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function parseArgs(argv) {
-  const args = { registry: path.resolve(rootDir, "../zunia-chain-registry") };
+  const args = {
+    registry: path.resolve(rootDir, "../zunia-chain-registry"),
+    probe: true,
+    chainRegistry: undefined,
+  };
   for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--no-probe") args.probe = false;
+    if (argv[i] === "--chain-registry" && argv[i + 1]) {
+      args.chainRegistry = path.resolve(argv[i + 1]);
+      i += 1;
+    }
     if (argv[i] === "--registry" && argv[i + 1]) {
       args.registry = path.resolve(argv[i + 1]);
       i += 1;
@@ -125,13 +150,13 @@ async function mapPool(items, concurrency, fn) {
   return out;
 }
 
-async function fetchJson(url, { timeoutMs = 15_000 } = {}) {
+async function fetchJson(url, { timeoutMs = 15_000, headers = {} } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       signal: ctrl.signal,
-      headers: { "user-agent": "zunia-chain-catalog" },
+      headers: { "user-agent": "zunia-chain-catalog", ...headers },
     });
     if (!res.ok) throw new Error(`${res.status} ${url}`);
     return await res.json();
@@ -188,6 +213,91 @@ async function fetchOfficialRegistry() {
     console.warn(`  cosmos testnets: ${err.message}`);
   }
 
+  return byChainId;
+}
+
+/**
+ * Status and public endpoints from cosmos/chain-registry, keyed by chain_id.
+ * Reads a local clone when given (CI and tests), else GitHub: the two
+ * directory listings, then each chain.json. Mainnets come before testnets so a
+ * chain id listed twice keeps the mainnet's endpoints first.
+ * Rows: { status, rest: string[], rpc: string[] }; a chain id found under more
+ * than one folder is "killed" only when every row is.
+ */
+async function fetchRegistryApis(localDir) {
+  const rows = [];
+  const add = (chain) => {
+    if (typeof chain?.chain_id !== "string" || !chain.chain_id) return;
+    rows.push({
+      chainId: chain.chain_id,
+      status: chain.status,
+      rest: registryAddresses(chain.apis?.rest),
+      rpc: registryAddresses(chain.apis?.rpc),
+    });
+  };
+  const readLocal = (dir, name) => {
+    try {
+      add(JSON.parse(fs.readFileSync(path.join(dir, name, "chain.json"), "utf8")));
+    } catch {
+      /* folder without chain.json */
+    }
+  };
+  const listLocal = (dir) =>
+    fs.existsSync(dir)
+      ? fs
+          .readdirSync(dir, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && !/^[_.]/.test(d.name) && d.name !== "testnets")
+          .map((d) => d.name)
+          .sort()
+      : [];
+
+  if (localDir) {
+    for (const name of listLocal(localDir)) readLocal(localDir, name);
+    const testnets = path.join(localDir, "testnets");
+    for (const name of listLocal(testnets)) readLocal(testnets, name);
+  } else {
+    const headers = process.env.GITHUB_TOKEN
+      ? { authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
+      : {};
+    const list = async (sub) => {
+      const listing = await fetchJson(
+        `https://api.github.com/repos/cosmos/chain-registry/contents/${sub}`.replace(/\/$/, ""),
+        { headers },
+      );
+      return (Array.isArray(listing) ? listing : [])
+        .filter(
+          (row) =>
+            row?.type === "dir" && !/^[_.]/.test(row.name) && row.name !== "testnets",
+        )
+        .map((row) => row.name);
+    };
+    for (const prefix of ["", "testnets/"]) {
+      const names = await list(prefix.replace(/\/$/, ""));
+      const fetched = await mapPool(names, 16, async (name) => {
+        try {
+          return await fetchJson(
+            `https://raw.githubusercontent.com/cosmos/chain-registry/master/${prefix}${name}/chain.json`,
+            { timeoutMs: 10_000 },
+          );
+        } catch {
+          return null;
+        }
+      });
+      for (const chain of fetched) add(chain);
+    }
+  }
+
+  const byChainId = new Map();
+  for (const row of rows) {
+    const prev = byChainId.get(row.chainId);
+    if (!prev) {
+      byChainId.set(row.chainId, { status: row.status, rest: row.rest, rpc: row.rpc });
+      continue;
+    }
+    prev.status = prev.status === "killed" && row.status === "killed" ? "killed" : row.status === "killed" ? prev.status : row.status;
+    prev.rest = [...new Set([...prev.rest, ...row.rest])];
+    prev.rpc = [...new Set([...prev.rpc, ...row.rpc])];
+  }
   return byChainId;
 }
 
@@ -329,6 +439,9 @@ function serialize(entries) {
     }
     if (e.rpc) parts.push(`rpc: ${JSON.stringify(e.rpc)}`);
     if (e.rest) parts.push(`rest: ${JSON.stringify(e.rest)}`);
+    if (e.rpcFallbacks?.length) parts.push(`rpcFallbacks: ${JSON.stringify(e.rpcFallbacks)}`);
+    if (e.restFallbacks?.length) parts.push(`restFallbacks: ${JSON.stringify(e.restFallbacks)}`);
+    if (e.status) parts.push(`status: ${JSON.stringify(e.status)}`);
     if (e.iconPath) parts.push(`iconPath: ${JSON.stringify(e.iconPath)}`);
     if (e.iconUrl) parts.push(`iconUrl: ${JSON.stringify(e.iconUrl)}`);
     if (e.registrySlug) {
@@ -350,13 +463,53 @@ ${lines.join("\n")}
 `;
 }
 
-const { registry } = parseArgs(process.argv.slice(2));
+/** Probes every chain and writes rest/rpc/fallbacks/status onto its entry. Returns a summary. */
+async function applyEndpointHealth(entries, apis) {
+  const gate = hostGate();
+  const cache = new Map();
+  const probe = (kind, fn) => (url, chainId) => {
+    const key = `${kind} ${url} ${chainId}`;
+    if (!cache.has(key)) cache.set(key, gate(url, () => fn(url, chainId)));
+    return cache.get(key);
+  };
+  const probes = { rest: probe("rest", probeRest), rpc: probe("rpc", probeRpc) };
+  let done = 0;
+  const resolved = await mapLimit(entries, 8, async (entry) => {
+    const out = await resolveChainEndpoints(entry, apis.get(entry.chainId), probes);
+    done += 1;
+    if (done % 50 === 0) console.log(`  probed ${done}/${entries.length}`);
+    return out;
+  });
+  const changed = { rest: 0, rpc: 0 };
+  const counts = { mainnet: { live: 0, killed: 0, unreachable: 0 }, testnet: { live: 0, killed: 0, unreachable: 0 } };
+  entries.forEach((entry, i) => {
+    const r = resolved[i];
+    if (r.rest !== entry.rest) changed.rest += 1;
+    if (r.rpc !== entry.rpc) changed.rpc += 1;
+    entry.rest = r.rest;
+    entry.rpc = r.rpc;
+    entry.restFallbacks = r.restFallbacks;
+    entry.rpcFallbacks = r.rpcFallbacks;
+    entry.status = r.status;
+    counts[entry.network][r.status] += 1;
+  });
+  return { changed, counts };
+}
+
+const { registry, probe, chainRegistry } = parseArgs(process.argv.slice(2));
 console.log("chain catalog: resolving cosmos registry + Cosmostation slugs…");
 const [official, cosmostation] = await Promise.all([
   fetchOfficialRegistry(),
   fetchCosmostationSlugs(),
 ]);
 const entries = readRegistry(registry, official, cosmostation);
+let health = null;
+if (probe) {
+  console.log("chain catalog: probing endpoints (8 s timeout, 8 chains at a time)…");
+  const apis = await fetchRegistryApis(chainRegistry);
+  if (apis.size === 0) throw new Error("cosmos/chain-registry returned no chains; refusing to probe blind");
+  health = await applyEndpointHealth(entries, apis);
+}
 const outFile = path.join(rootDir, "lib/chain-catalog.generated.ts");
 fs.writeFileSync(outFile, serialize(entries));
 
@@ -399,3 +552,14 @@ const noFeatures = entries.filter((e) => !e.features).length;
 console.log(
   `  features: ${cosmwasm} declare cosmwasm, ${noFeatures} publish no feature list`,
 );
+if (health) {
+  for (const network of ["mainnet", "testnet"]) {
+    const c = health.counts[network];
+    console.log(`  ${network}: ${c.live} live, ${c.killed} killed, ${c.unreachable} unreachable`);
+  }
+  console.log(
+    `  primary endpoints changed: ${health.changed.rest} rest, ${health.changed.rpc} rpc`,
+  );
+} else {
+  console.log("  endpoint probes skipped (--no-probe): registry values kept");
+}

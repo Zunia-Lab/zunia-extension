@@ -412,7 +412,6 @@ describe("buyOptions", () => {
       "DAI.axl@osmosis",
       "ETH.axl@home",
       "ETH.axl@osmosis",
-      "EVMOS@home",
       "IST@home",
       "IST@osmosis",
       "JKL@home",

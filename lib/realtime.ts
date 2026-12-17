@@ -364,7 +364,10 @@ export async function syncRealtime(): Promise<void> {
   // rest fall through to the poll below with no socket and no error.
   const watchable = canSocket
     ? accounts
-        .filter((account) => Boolean(findCatalogEntry(account.chainId)?.rpc))
+        .filter((account) => {
+          const entry = findCatalogEntry(account.chainId);
+          return Boolean(entry?.rpc) && entry?.status !== "killed";
+        })
         .slice(0, MAX_LIVE_CHAINS)
     : [];
   const wanted = new Map(watchable.map((account) => [account.chainId, account.address]));
@@ -383,7 +386,7 @@ export async function syncRealtime(): Promise<void> {
       chainId,
       openChainStream({
         chainId,
-        endpoints: [entry.rpc],
+        endpoints: [entry.rpc, ...(entry.rpcFallbacks ?? [])],
         subscriptions: subscriptionsFor(chainId, address),
         onTx: (notice) => void onChainEvent(notice),
         onState: (state: StreamState) => {
