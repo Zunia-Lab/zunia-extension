@@ -36,26 +36,26 @@ jobs:
       GH_TOKEN: ${{ secrets.ZUNIA_SYNC_TOKEN }}
       GITHUB_TOKEN: ${{ secrets.ZUNIA_SYNC_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: zunia-extension
           token: ${{ secrets.ZUNIA_SYNC_TOKEN }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: Zunia-Lab/zunia-chain-registry
           path: zunia-chain-registry
           token: ${{ secrets.ZUNIA_SYNC_TOKEN }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: Zunia-Lab/zunia-mobile
           path: zunia-mobile
           token: ${{ secrets.ZUNIA_SYNC_TOKEN }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: Zunia-Lab/zunia-dashboard
           path: zunia-dashboard
           token: ${{ secrets.ZUNIA_SYNC_TOKEN }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
