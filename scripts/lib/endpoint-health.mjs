@@ -107,9 +107,12 @@ export async function liveCandidates(candidates, check) {
 }
 
 /**
- * One kind of endpoint (rest or rpc): the current one stays primary while it
- * is live, otherwise the first live candidate takes over. Nothing live keeps
- * the current value and reports `live: false`.
+ * One kind of endpoint (rest or rpc). `liveList` holds the live candidates in
+ * candidate order, and candidates start with the current primary, then its
+ * current fallbacks, then registry addresses. So: the primary stays while it is
+ * live, otherwise the first live candidate takes over; fallbacks keep their
+ * existing order, with newly live registry candidates appended. Nothing live
+ * keeps the current value and reports `live: false`.
  */
 export function chooseEndpoints(current, candidates, liveList) {
   if (liveList.length === 0) return { primary: current, fallbacks: [], live: false };
@@ -124,10 +127,81 @@ export function chooseEndpoints(current, candidates, liveList) {
   return { primary, fallbacks, live: true };
 }
 
+/** A failed probe is retried: one try plus two more, each with a longer timeout. */
+export const RETRY_TIMEOUTS_MS = [PROBE_TIMEOUT_MS, 15_000, 15_000];
+export const RETRY_BACKOFF_MS = [500, 1_500];
+
+/**
+ * Wraps `probe(url, chainId, {timeoutMs})` so only an endpoint that fails every
+ * attempt counts as dead. One timeout or one 503 no longer flips a chain.
+ */
+export function withRetries(
+  probe,
+  { timeouts = RETRY_TIMEOUTS_MS, backoffMs = RETRY_BACKOFF_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {},
+) {
+  return async (url, chainId) => {
+    for (let attempt = 0; attempt < timeouts.length; attempt += 1) {
+      let ok = false;
+      try {
+        ok = (await probe(url, chainId, { timeoutMs: timeouts[attempt] })) === true;
+      } catch {
+        ok = false;
+      }
+      if (ok) return true;
+      if (attempt < timeouts.length - 1) await sleep(backoffMs[attempt] ?? backoffMs[backoffMs.length - 1] ?? 0);
+    }
+    return false;
+  };
+}
+
+const quoted = String.raw`("(?:[^"\\]|\\.)*")`;
+const listOf = String.raw`(\[[^\]]*\])`;
+
+/**
+ * Reads rest/rpc/fallbacks/status per chain out of a previously generated
+ * lib/chain-catalog.generated.ts, so a run starts from the last published state
+ * instead of the registry copy. Returns Map<chainId, {rest, rpc, restFallbacks, rpcFallbacks, status}>.
+ */
+export function parsePreviousCatalog(text) {
+  const out = new Map();
+  for (const line of String(text).split("\n")) {
+    const id = line.match(new RegExp(`^\\s*\\{ chainId: ${quoted}`));
+    if (!id) continue;
+    const str = (key) => {
+      const m = line.match(new RegExp(`[ ,]${key}: ${quoted}`));
+      return m ? JSON.parse(m[1]) : undefined;
+    };
+    const list = (key) => {
+      const m = line.match(new RegExp(`[ ,]${key}: ${listOf}`));
+      if (!m) return [];
+      try {
+        return JSON.parse(m[1]).filter((u) => typeof u === "string");
+      } catch {
+        return [];
+      }
+    };
+    out.set(JSON.parse(id[1]), {
+      rest: str("rest"),
+      rpc: str("rpc"),
+      restFallbacks: list("restFallbacks"),
+      rpcFallbacks: list("rpcFallbacks"),
+      status: str("status"),
+    });
+  }
+  return out;
+}
+
 /**
  * Health fields for one chain.
  *
- * @param {{chainId: string, rest?: string, rpc?: string}} chain
+ * Starting point: `chain.previous` (the last published rest/rpc/fallbacks) when
+ * given, else the registry copy in `chain.rest` / `chain.rpc`. Candidate order
+ * is deterministic: current primary, its existing fallbacks in their order, the
+ * zunia-chain-registry copy, then cosmos/chain-registry addresses in order.
+ * Status is "unreachable" only when no REST candidate answers (after retries)
+ * and goes straight back to "live" once one does.
+ *
+ * @param {{chainId: string, rest?: string, rpc?: string, previous?: {rest?: string, rpc?: string, restFallbacks?: string[], rpcFallbacks?: string[]}}} chain
  * @param {{status?: string, rest: string[], rpc: string[]} | undefined} registry
  * @param {{rest: (url: string, chainId: string) => Promise<boolean>, rpc: (url: string, chainId: string) => Promise<boolean>}} probes
  */
@@ -136,14 +210,25 @@ export async function resolveChainEndpoints(chain, registry, probes) {
     // Officially shut down: no node worth asking, and nothing to fail over to.
     return { rest: chain.rest, rpc: chain.rpc, restFallbacks: [], rpcFallbacks: [], status: "killed" };
   }
-  const restCandidates = candidatesFor(chain.rest, registry?.rest ?? []);
-  const rpcCandidates = candidatesFor(chain.rpc, registry?.rpc ?? []);
+  const prev = chain.previous ?? {};
+  const currentRest = prev.rest || chain.rest;
+  const currentRpc = prev.rpc || chain.rpc;
+  const restCandidates = candidatesFor(currentRest, [
+    ...(prev.restFallbacks ?? []),
+    ...(chain.rest ? [chain.rest] : []),
+    ...(registry?.rest ?? []),
+  ]);
+  const rpcCandidates = candidatesFor(currentRpc, [
+    ...(prev.rpcFallbacks ?? []),
+    ...(chain.rpc ? [chain.rpc] : []),
+    ...(registry?.rpc ?? []),
+  ]);
   const [restLive, rpcLive] = await Promise.all([
     liveCandidates(restCandidates, (url) => probes.rest(url, chain.chainId)),
     liveCandidates(rpcCandidates, (url) => probes.rpc(url, chain.chainId)),
   ]);
-  const rest = chooseEndpoints(chain.rest, restCandidates, restLive);
-  const rpc = chooseEndpoints(chain.rpc, rpcCandidates, rpcLive);
+  const rest = chooseEndpoints(currentRest, restCandidates, restLive);
+  const rpc = chooseEndpoints(currentRpc, rpcCandidates, rpcLive);
   return {
     rest: rest.primary,
     rpc: rpc.primary,

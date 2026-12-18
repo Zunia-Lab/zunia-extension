@@ -30,8 +30,10 @@ import {
   mapLimit,
   probeRest,
   probeRpc,
+  parsePreviousCatalog,
   registryAddresses,
   resolveChainEndpoints,
+  withRetries,
 } from "./lib/endpoint-health.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -464,7 +466,7 @@ ${lines.join("\n")}
 }
 
 /** Probes every chain and writes rest/rpc/fallbacks/status onto its entry. Returns a summary. */
-async function applyEndpointHealth(entries, apis) {
+async function applyEndpointHealth(entries, apis, previous) {
   const gate = hostGate();
   const cache = new Map();
   const probe = (kind, fn) => (url, chainId) => {
@@ -472,10 +474,18 @@ async function applyEndpointHealth(entries, apis) {
     if (!cache.has(key)) cache.set(key, gate(url, () => fn(url, chainId)));
     return cache.get(key);
   };
-  const probes = { rest: probe("rest", probeRest), rpc: probe("rpc", probeRpc) };
+  // A failed probe is retried (longer timeout each time) before it counts as dead.
+  const probes = {
+    rest: probe("rest", withRetries((url, id, opts) => probeRest(url, id, opts))),
+    rpc: probe("rpc", withRetries((url, id, opts) => probeRpc(url, id, opts))),
+  };
   let done = 0;
   const resolved = await mapLimit(entries, 8, async (entry) => {
-    const out = await resolveChainEndpoints(entry, apis.get(entry.chainId), probes);
+    const out = await resolveChainEndpoints(
+      { chainId: entry.chainId, rest: entry.rest, rpc: entry.rpc, previous: previous.get(entry.chainId) },
+      apis.get(entry.chainId),
+      probes,
+    );
     done += 1;
     if (done % 50 === 0) console.log(`  probed ${done}/${entries.length}`);
     return out;
@@ -484,8 +494,9 @@ async function applyEndpointHealth(entries, apis) {
   const counts = { mainnet: { live: 0, killed: 0, unreachable: 0 }, testnet: { live: 0, killed: 0, unreachable: 0 } };
   entries.forEach((entry, i) => {
     const r = resolved[i];
-    if (r.rest !== entry.rest) changed.rest += 1;
-    if (r.rpc !== entry.rpc) changed.rpc += 1;
+    const before = previous.get(entry.chainId);
+    if (r.rest !== (before?.rest ?? entry.rest)) changed.rest += 1;
+    if (r.rpc !== (before?.rpc ?? entry.rpc)) changed.rpc += 1;
     entry.rest = r.rest;
     entry.rpc = r.rpc;
     entry.restFallbacks = r.restFallbacks;
@@ -505,10 +516,15 @@ const [official, cosmostation] = await Promise.all([
 const entries = readRegistry(registry, official, cosmostation);
 let health = null;
 if (probe) {
-  console.log("chain catalog: probing endpoints (8 s timeout, 8 chains at a time)…");
+  console.log("chain catalog: probing endpoints (8 s timeout, 2 retries at 15 s, 8 chains at a time)…");
   const apis = await fetchRegistryApis(chainRegistry);
   if (apis.size === 0) throw new Error("cosmos/chain-registry returned no chains; refusing to probe blind");
-  health = await applyEndpointHealth(entries, apis);
+  // Start from the last generated catalog so two runs agree unless an endpoint really changed.
+  const previousFile = path.join(rootDir, "lib/chain-catalog.generated.ts");
+  const previous = fs.existsSync(previousFile)
+    ? parsePreviousCatalog(fs.readFileSync(previousFile, "utf8"))
+    : new Map();
+  health = await applyEndpointHealth(entries, apis, previous);
 }
 const outFile = path.join(rootDir, "lib/chain-catalog.generated.ts");
 fs.writeFileSync(outFile, serialize(entries));
