@@ -20,18 +20,18 @@ jobs:
       # package.json links the @zunialab packages to sibling checkouts until they are
       # published, so CI reproduces the local layout: this repo next to zunia-core,
       # zunia-ui and zunia-sdk, each built from its default branch.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: zunia-extension
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: Zunia-Lab/zunia-core
           path: zunia-core
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: Zunia-Lab/zunia-ui
           path: zunia-ui
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: Zunia-Lab/zunia-sdk
           path: zunia-sdk
@@ -56,10 +56,10 @@ jobs:
       - name: Build @zunialab/core
         run: bash zunia-core/scripts/build-wasm.sh
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: zunia-extension/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -101,7 +101,7 @@ jobs:
         working-directory: zunia-extension
         run: pnpm lint:firefox
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: zunia-extension-builds
           path: |
@@ -118,14 +118,14 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: zunia-extension
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: zunia-extension-builds
           path: zunia-extension/.output
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Build the Safari app for macOS and the iOS Simulator

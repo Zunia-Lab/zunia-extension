@@ -4594,7 +4594,6 @@ export function SwapScreen({
                   loading={planning && !routeView}
                   error={
                     result?.error ??
-                    (path === "relay" ? (inbound?.error ?? delivery?.error ?? null) : null) ??
                     (path === "pool-deliver" ? (delivery?.error ?? null) : null)
                   }
                   emptyTitle={liveReads ? "No route yet" : "Route planning is off"}

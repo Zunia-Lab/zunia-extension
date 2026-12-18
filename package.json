@@ -48,24 +48,24 @@
     "@zunialab/tokens": "^0.1.0",
     "@zunialab/ui": "^0.1.0",
     "qrcode-generator": "^2.0.4",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@eslint/js": "^9",
     "@tailwindcss/vite": "^4.3.3",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@wxt-dev/module-react": "^1.2.2",
     "eslint": "^9",
     "eslint-plugin-jsx-a11y": "^6.10",
     "eslint-plugin-react-hooks": "^7.1",
-    "globals": "^16",
+    "globals": "^17",
     "tailwindcss": "^4.3.3",
-    "typescript": "^5.7.0",
+    "typescript": "^6.0.3",
     "typescript-eslint": "^8",
-    "vitest": "^3.2.7",
-    "wxt": "^0.20.0"
+    "vitest": "^5.0.1",
+    "wxt": "^0.21.4"
   },
   "pnpm": {
     "//": "BOOTSTRAP: resolves the @zunialab/* semver ranges above to local paths until the npm scope is live. Delete this whole pnpm block once published. See zunia-ui/RELEASING.md.",

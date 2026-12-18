@@ -3,6 +3,7 @@
   "compilerOptions": {
     "jsx": "react-jsx",
     "strict": true,
+    "noUncheckedIndexedAccess": false,
     "skipLibCheck": true
   },
   "include": ["./**/*.ts", "./**/*.tsx", "./.wxt/wxt.d.ts"],
