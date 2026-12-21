@@ -2,7 +2,7 @@ import { bech32 } from "@scure/base";
 import { describe, expect, it } from "vitest";
 import { messageActivityGlyph } from "../../../zunia-ui/packages/ui/src/wallet/activity";
 
-import { describeMessage, describeTx, isSwapTx, parseTxDetail, pickMessage } from "../chain-queries";
+import { activitySign, describeMessage, describeTx, isSwapTx, parseTxDetail, pickMessage } from "../chain-queries";
 import { contractActionWords, contractCallOf, swapOfMemo } from "../contract-calls";
 import { identityOf } from "../token-identity";
 import { SKIP_ENTRY_POINT } from "../../config/interchain";
@@ -355,5 +355,18 @@ describe("the contract icon", () => {
   it("gives contract messages the file-code icon", () => {
     expect(messageActivityGlyph("MsgExecuteContract")?.iconName).toBe("fileCode");
     expect(messageActivityGlyph("MsgInstantiateContract2")?.iconName).toBe("fileCode");
+  });
+});
+
+describe("the sign of a history amount", () => {
+  it("marks what a contract, a swap or a liquidity withdrawal paid out as money in", () => {
+    expect(activitySign({ kind: "contract", amount: "12000000" })).toBe("+");
+    expect(activitySign({ kind: "swap", amount: "48989000" })).toBe("+");
+    expect(activitySign({ kind: "contract", amount: "-5000000" })).toBe("-");
+    expect(activitySign({ kind: "swap", amount: "-49750000" })).toBe("-");
+    // A call that moved nothing has no amount, so no sign.
+    expect(activitySign({ kind: "contract" })).toBe("");
+    // Staking moves value between the account's own balances.
+    expect(activitySign({ kind: "staking", amount: "2000000" })).toBe("");
   });
 });

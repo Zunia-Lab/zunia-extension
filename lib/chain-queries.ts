@@ -44,6 +44,7 @@ import {
 import {
   hydrateTokenIdentities,
   ibcDenomFor,
+  identifyHeld,
   identityOf,
   type TokenIdentity,
   type TokenProvenance,
@@ -1673,34 +1674,65 @@ export async function fetchActivity(
   }
 
   const seen = new Set<string>();
-  const items: ActivityItem[] = [];
+  const txs: TxSearchTx[] = [];
   for (const response of responses) {
     if (response.status !== "fulfilled") continue;
     for (const tx of response.value.tx_responses ?? []) {
       const hash = tx.txhash ?? "";
       if (!hash || seen.has(hash)) continue;
       seen.add(hash);
-      const description = describeTx(tx, address, chainId);
-      if (!description) continue;
-      const {
-        summary: _summary,
-        channel: _channel,
-        contract: _contract,
-        proposalId: _proposalId,
-        vote: _vote,
-        ...described
-      } = description;
-      items.push({
-        chainId,
-        hash,
-        timestamp: tx.timestamp ? Date.parse(tx.timestamp) : 0,
-        success: (tx.code ?? 0) === 0,
-        ...described,
-      });
+      txs.push(tx);
+    }
+  }
+  const read = () => txs.flatMap((tx) => activityItemOf(tx, address, chainId));
+  let items = read();
+
+  // A voucher the account sent away entirely is no longer held, so the
+  // balance reader never names it and its rows would read in base units
+  // (`-52875075958703384 base units ibc/8EC2…`). Name the ones the history
+  // mentions as the balance reader names held ones (one bounded lookup each,
+  // a miss remembered), then read the rows again.
+  const unnamed = [
+    ...new Set(
+      items.flatMap((item) =>
+        item.denom?.startsWith("ibc/") && (item.provenance ?? "unknown") === "unknown" ? [item.denom] : [],
+      ),
+    ),
+  ];
+  if (unnamed.length > 0) {
+    const named = await identifyHeld(chainId, unnamed).catch(() => null);
+    if (named && unnamed.some((denom) => (named.get(denom)?.provenance ?? "unknown") !== "unknown")) {
+      items = read();
     }
   }
 
   return items.sort((a, b) => b.timestamp - a.timestamp).slice(0, size);
+}
+
+type TxSearchTx = NonNullable<TxSearchResponse["tx_responses"]>[number];
+
+/** One searched transaction as a history row, or nothing when it does not concern `address`. */
+function activityItemOf(tx: TxSearchTx, address: string, chainId: string): ActivityItem[] {
+  const hash = tx.txhash ?? "";
+  const description = describeTx(tx, address, chainId);
+  if (!hash || !description) return [];
+  const {
+    summary: _summary,
+    channel: _channel,
+    contract: _contract,
+    proposalId: _proposalId,
+    vote: _vote,
+    ...described
+  } = description;
+  return [
+    {
+      chainId,
+      hash,
+      timestamp: tx.timestamp ? Date.parse(tx.timestamp) : 0,
+      success: (tx.code ?? 0) === 0,
+      ...described,
+    },
+  ];
 }
 
 /* -------------------------------------------------------------------------- *
@@ -1719,12 +1751,14 @@ function heldRow(item: Pick<ActivityItem, "chainId" | "denom">, balances: HeldBa
 
 /**
  * `-` when value left the account, `+` when it arrived (a receipt, an IBC
- * delivery, claimed rewards), nothing for staking, which moves value between
- * the account's own balances.
+ * delivery, claimed rewards, what a contract, a swap or a liquidity
+ * withdrawal paid out), nothing for staking, which moves value between the
+ * account's own balances.
  */
 export function activitySign(item: Pick<ActivityItem, "amount" | "kind">): "-" | "+" | "" {
   if (item.amount?.startsWith("-")) return "-";
-  return item.kind === "received" || item.kind === "ibc" || item.kind === "claim" ? "+" : "";
+  if (item.kind === "received" || item.kind === "ibc" || item.kind === "claim") return "+";
+  return item.amount && (item.kind === "contract" || item.kind === "swap") ? "+" : "";
 }
 
 /**
