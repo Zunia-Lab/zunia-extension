@@ -540,6 +540,7 @@ function AppBody({ state }: { state: ExtensionState }) {
             chain={selectedChain}
             balance={balances[selectedChain.chainId]}
             price={prices[selectedChain.chainId]}
+            prices={prices}
             loading={balancesLoading || chainsLoading}
             onBack={back}
             onNavigate={(next, chainId) => go(next, chainId)}
