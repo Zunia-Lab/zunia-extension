@@ -16,7 +16,18 @@ import {
   type Ics20PacketData,
 } from "@zunialab/interchain";
 
-import { chainTicker, findCatalogEntry } from "./chain-catalog";
+import { CHAIN_CATALOG, chainTicker, findCatalogEntry } from "./chain-catalog";
+import {
+  KNOWN_CONTRACTS,
+  contractActionWords,
+  contractCallOf,
+  isSwapAction,
+  jsonObjectOf,
+  swapOfExecuteMsg,
+  swapOfMemo,
+  type SwapIntent,
+} from "./contract-calls";
+import { contractAddressesOf, incomingCoins, readTxTransfers, type TxTransfer } from "./tx-events";
 import { hasLiveBalancePermission, heldTokenIdentity, type TokenBalance } from "./balances";
 import { coinDisplay, type CoinDisplay } from "./coin-display";
 import { shortAddress, shortDenom } from "./format";
@@ -157,6 +168,8 @@ export type ActivityKind =
   | "staking"
   | "claim"
   | "governance"
+  /** A smart contract: the account's own call, or a payout from one. */
+  | "contract"
   | "other";
 
 export interface ActivityItem {
@@ -738,12 +751,21 @@ export function receivedDenomOf(chainId: string, packetDenom: string, ends: Pack
 /** A relayer delivers a packet with client updates around it. */
 const RELAYER_UPKEEP = /\.(MsgUpdateClient|MsgAcknowledgement|MsgTimeout|MsgTimeoutOnClose)$/;
 
+/** Osmosis liquidity: concentrated positions and the older balancer pools. */
+const LIQUIDITY_IN =
+  /\.(MsgCreatePosition|MsgAddToPosition|MsgJoinPool|MsgJoinSwapExternAmountIn|MsgJoinSwapShareAmountOut)$/;
+const LIQUIDITY_OUT = /\.(MsgWithdrawPosition|MsgExitPool|MsgExitSwapShareAmountIn|MsgExitSwapExternAmountOut)$/;
+/** A liquidity provider collecting what its positions earned. */
+const POOL_REWARDS = /\.(MsgCollectSpreadRewards|MsgCollectIncentives)$/;
+
 /**
  * The message a transaction is about, for this account.
  *
  * A relayer's transaction usually opens with a client update and may deliver
- * packets for many people, so the one delivering to this account wins, then
- * the first message that is not relayer upkeep.
+ * packets for many people, so the one delivering to this account wins. Then a
+ * liquidity move, which apps wrap with a swap and a transfer ("zap"), so the
+ * row says "Add liquidity" rather than "Swap". Then the first message that is
+ * not relayer upkeep.
  */
 export function pickMessage(
   messages: readonly Record<string, unknown>[],
@@ -755,6 +777,11 @@ export function pickMessage(
       receivedPacket(message)?.data.receiver === address,
   );
   if (delivery) return delivery;
+  const liquidity = messages.find((message) => {
+    const type = typeUrlOf(message);
+    return LIQUIDITY_IN.test(type) || LIQUIDITY_OUT.test(type);
+  });
+  if (liquidity) return liquidity;
   return (
     messages.find((message) => {
       const type = typeUrlOf(message);
@@ -790,6 +817,24 @@ function coinWords(amount: string, facts: CoinFacts & { denom: string }): string
   return `${formatTokenAmount(amount, facts, "confirm")} ${unitOf(facts, facts.denom || undefined)}`;
 }
 
+/**
+ * A coin's fields on a history row, named by one identity so the title, the
+ * amount and the sentence agree. `denom` absent: the coin's denom on this
+ * chain is not known (see MsgRecvPacket).
+ */
+function coinOf(amount: string, denom: string | undefined, facts: CoinFacts, sign: "" | "-") {
+  return {
+    amount: `${sign}${amount}`,
+    ...(denom ? { denom } : {}),
+    decimals: facts.decimals,
+    symbol: facts.ticker,
+    decimalsKnown: facts.decimalsKnown,
+    provenance: facts.provenance,
+    proven: facts.proven,
+    words: coinWords(amount, { ...facts, denom: denom ?? "" }),
+  };
+}
+
 /** One message as the history row and the detail list describe it. */
 export interface DescribedMessage {
   kind: ActivityKind;
@@ -817,44 +862,16 @@ export interface DescribedMessage {
 
 /** What {@link describeMessage} knows of the transaction around a message. */
 export interface MessageContext {
-  /** The transaction swaps through the crosschain-swaps contract ({@link isSwapTx}). */
+  /** The transaction swaps the way Swap signs one ({@link isSwapTx}). */
   readonly swapTx?: boolean;
   /** Zunia's fee treasuries (config/fees.ts); the compiled-in map unless a test passes its own. */
   readonly feeRecipients?: SwapFeeRecipients;
-}
-
-/** How deep a packet-forward memo's `next` is followed: further than any route Swap signs. */
-const MAX_FORWARD_DEPTH = 4;
-
-/** Whether a packet memo, or a forward it nests, calls `osmosis_swap` through ibc-hooks. */
-function memoCallsSwap(memo: unknown, depth = 0): boolean {
-  if (depth > MAX_FORWARD_DEPTH) return false;
-  let parsed: Record<string, unknown> | null;
-  if (typeof memo === "string") {
-    try {
-      parsed = asRecord(JSON.parse(memo) as unknown);
-    } catch {
-      return false;
-    }
-  } else {
-    parsed = asRecord(memo);
-  }
-  if (!parsed) return false;
-  const call = asRecord(asRecord(parsed.wasm)?.msg);
-  if (call && Object.hasOwn(call, "osmosis_swap")) return true;
-  return memoCallsSwap(asRecord(parsed.forward)?.next, depth + 1);
-}
-
-/** A contract call's ExecuteMsg as a node returns it: JSON, or base64 of JSON. */
-function executeMsgOf(raw: unknown): Record<string, unknown> | null {
-  const json = asRecord(raw);
-  if (json) return json;
-  if (typeof raw !== "string" || raw === "") return null;
-  try {
-    return asRecord(JSON.parse(decodeBase64Utf8(raw)) as unknown);
-  } catch {
-    return null;
-  }
+  /** Every coin movement the chain recorded for the transaction (lib/tx-events.ts). */
+  readonly transfers?: readonly TxTransfer[];
+  /** The contracts the transaction ran, from its events and its messages. */
+  readonly contracts?: ReadonlySet<string>;
+  /** The message's position in the transaction, to read its own movements. */
+  readonly msgIndex?: number;
 }
 
 /** Osmosis poolmanager's swap messages, the ones Swap signs in Osmosis's own pools. */
@@ -862,20 +879,121 @@ const POOL_SWAP_TYPES = [".MsgSwapExactAmountIn", ".MsgSplitRouteSwapExactAmount
 
 /**
  * Whether a transaction is a swap the way Swap signs one: a contract call to
- * `osmosis_swap` (the crosschain-swaps contract, funds already on Osmosis), an
- * ICS20 transfer whose memo calls it when it arrives (funds on another chain),
- * or poolmanager's own swap message (Osmosis's pools, funds on Osmosis).
+ * Skip's entry point (`swap_and_action`) or the crosschain-swaps contract
+ * (`osmosis_swap`) with funds already on Osmosis, an ICS20 transfer whose memo
+ * calls either when it arrives (funds on another chain, directly or after
+ * packet-forward hops), or poolmanager's own swap message (Osmosis's pools).
  */
 export function isSwapTx(messages: readonly Record<string, unknown>[]): boolean {
   return messages.some((message) => {
     const type = typeUrlOf(message);
     if (type.includes("poolmanager") && POOL_SWAP_TYPES.some((name) => type.endsWith(name))) return true;
     if (type.endsWith(".MsgExecuteContract")) {
-      const call = executeMsgOf(message.msg);
-      return call !== null && Object.hasOwn(call, "osmosis_swap");
+      return swapOfExecuteMsg(text(message.contract), jsonObjectOf(message.msg)) !== null;
     }
-    return type.endsWith(".MsgTransfer") && memoCallsSwap(message.memo);
+    return type.endsWith(".MsgTransfer") && swapOfMemo(message.memo) !== null;
   });
+}
+
+/** The chain an address lives on, by its bech32 prefix; the longest prefix wins. */
+function chainOfAddress(address: string): string | null {
+  let best: { chainId: string; length: number } | null = null;
+  for (const entry of CHAIN_CATALOG) {
+    if (entry.network !== "mainnet" || !entry.bech32Prefix) continue;
+    const prefix = `${entry.bech32Prefix}1`;
+    if (address.startsWith(prefix) && (!best || prefix.length > best.length)) {
+      best = { chainId: entry.chainId, length: prefix.length };
+    }
+  }
+  return best?.chainId ?? null;
+}
+
+/**
+ * The ticker a swap pays out in, when a registry or the token table lists its
+ * output. An unlisted denom is not named: a memo can ask for any spelling.
+ */
+function swapOutTicker(swap: SwapIntent | null): string | null {
+  if (!swap?.outDenom) return null;
+  const chainId = chainOfAddress(swap.contract);
+  if (!chainId) return null;
+  const facts = identityOf(chainId, swap.outDenom);
+  return facts.provenance === "unknown" || !facts.listed ? null : facts.ticker;
+}
+
+/** `Swap ATOM for USDC.inj`, `Swap ATOM`, or `Swap` when neither side is named. */
+function swapTitle(inTicker: string, outTicker: string | null): string {
+  if (inTicker && outTicker) return `Swap ${inTicker} for ${outTicker}`;
+  if (inTicker) return `Swap ${inTicker}`;
+  return outTicker ? `Swap for ${outTicker}` : "Swap";
+}
+
+/** How the history names a contract: its known name, or its address. */
+function contractName(contract: string): string {
+  return KNOWN_CONTRACTS.get(contract)?.name ?? contract;
+}
+
+/** The same, short enough for a sentence. */
+function contractWords(contract: string): string {
+  return KNOWN_CONTRACTS.get(contract)?.name ?? shortAddress(contract);
+}
+
+/** An NFT id short and plain enough for a title: `#42`. */
+function nftLabel(raw: unknown): string {
+  const id = text(raw);
+  return /^[A-Za-z0-9._:-]{1,32}$/.test(id) ? ` #${id}` : "";
+}
+
+/** Fields that hold the account that signs a message. */
+const SIGNER_FIELDS = [
+  "sender",
+  "from_address",
+  "delegator_address",
+  "voter",
+  "depositor",
+  "proposer",
+  "signer",
+  "creator",
+  "granter",
+  "grantee",
+] as const;
+
+/** Whether `address` signed `message`. */
+function signedBy(message: Record<string, unknown>, address: string): boolean {
+  if (SIGNER_FIELDS.some((field) => text(message[field]) === address)) return true;
+  const inputs = Array.isArray(message.inputs) ? message.inputs : [];
+  return inputs.some((input) => text(asRecord(input)?.address) === address);
+}
+
+/**
+ * What came in for `address`: every movement to it in the transaction, or in
+ * one message's movements when the node says which. `contractsOnly` keeps
+ * coins a contract sent.
+ */
+function incomingFor(
+  context: MessageContext,
+  address: string,
+  options: { contractsOnly?: boolean; ownMessage?: boolean; prefer?: string } = {},
+): (Coin & { sender: string }) | null {
+  const transfers = context.transfers ?? [];
+  const contracts = context.contracts ?? new Set<string>();
+  const coins = incomingCoins(transfers, address, {
+    ...(options.contractsOnly ? { from: (sender: string) => contracts.has(sender) || KNOWN_CONTRACTS.has(sender) } : {}),
+    ...(options.ownMessage && context.msgIndex !== undefined ? { msgIndex: context.msgIndex } : {}),
+  });
+  return coins.find((coin) => coin.denom === options.prefer) ?? coins[0] ?? null;
+}
+
+/** What `address` paid out in one message, when the node says which movements are its. */
+function outgoingFor(context: MessageContext, address: string): Coin | null {
+  const transfers = (context.transfers ?? []).filter(
+    (transfer) =>
+      transfer.sender === address &&
+      transfer.recipient !== address &&
+      context.msgIndex !== undefined &&
+      transfer.msgIndex === context.msgIndex,
+  );
+  const coin = transfers[0]?.coins[0];
+  return coin ? { denom: coin.denom, amount: coin.amount } : null;
 }
 
 /**
@@ -900,18 +1018,7 @@ export function describeMessage(
   const nativeDenom = findCatalogEntry(chainId)?.coinMinimalDenom ?? "";
   const native = identityOf(chainId, nativeDenom);
   const plain = { decimals: native.decimals, symbol: nativeDenom ? native.ticker : "" };
-  /** `denom` absent: the coin's denom on this chain is not known (see MsgRecvPacket). */
-  const coinOf = (amount: string, denom: string | undefined, facts: CoinFacts, sign: "" | "-") => ({
-    amount: `${sign}${amount}`,
-    ...(denom ? { denom } : {}),
-    decimals: facts.decimals,
-    symbol: facts.ticker,
-    decimalsKnown: facts.decimalsKnown,
-    provenance: facts.provenance,
-    proven: facts.proven,
-    words: coinWords(amount, { ...facts, denom: denom ?? "" }),
-  });
-  const withCoin = (coin: Coin | null, sign: "" | "-" = "") =>
+  const withCoin =(coin: Coin | null, sign: "" | "-" = "") =>
     coin ? coinOf(coin.amount, coin.denom, identityOf(chainId, coin.denom), sign) : { ...plain, words: "" };
 
   if (type.endsWith(".MsgSend")) {
@@ -961,6 +1068,21 @@ export function describeMessage(
     const receiver = text(message.receiver);
     const channel = text(message.source_channel);
     const { words, ...coin } = withCoin(firstCoin(message.token), "-");
+    // A transfer whose memo swaps on arrival is a swap the user signed here.
+    const swap = swapOfMemo(message.memo);
+    if (swap) {
+      const out = swapOutTicker(swap);
+      return {
+        kind: "swap",
+        title: swapTitle(coin.symbol, out),
+        subtitle: `via ${contractName(swap.contract)}`,
+        ...coin,
+        from: text(message.sender) || address,
+        to: receiver,
+        channel,
+        summary: `Swap ${words || "tokens"}${out ? ` for ${out}` : ""} through ${contractWords(swap.contract)}, sent over IBC on ${channel}`,
+      };
+    }
     return {
       kind: "ibc",
       title: `Send ${coin.symbol} over IBC`,
@@ -1042,34 +1164,260 @@ export function describeMessage(
     };
   }
 
-  if (type.includes("MsgSwap") || type.endsWith(".MsgJoinPool") || type.endsWith(".MsgExitPool")) {
-    const { words, ...coin } = withCoin(firstCoin(message.token_in ?? message.token_in_maxs), "-");
-    const routes = Array.isArray(message.routes) ? message.routes : [];
-    const outDenom = text(asRecord(routes[routes.length - 1])?.token_out_denom);
-    const outSymbol = outDenom ? identityOf(chainId, outDenom).ticker : "";
+  if (LIQUIDITY_IN.test(type) || LIQUIDITY_OUT.test(type)) {
+    const adding = LIQUIDITY_IN.test(type);
+    const pool = text(message.pool_id);
+    const position = text(message.position_id);
+    const where = pool ? `pool #${pool}` : position ? `position #${position}` : "a pool";
+    // What went in is in the message or the events; what came out only in the events.
+    const coinIn =
+      firstCoin(message.tokens_provided ?? message.token_in_maxs ?? message.token_in) ?? outgoingFor(context, address);
+    const coinOut = adding ? null : incomingFor(context, address, { ownMessage: true });
+    const { words, ...coin } = adding ? withCoin(coinIn, "-") : withCoin(coinOut);
     return {
       kind: "swap",
-      title: humanType(type),
-      subtitle: outSymbol ? `${coin.symbol} for ${outSymbol}` : type,
+      title: adding ? "Add liquidity" : "Remove liquidity",
+      subtitle: `in ${where}`,
       ...coin,
-      summary: words
-        ? `${humanType(type)}: ${words}${outSymbol ? ` for ${outSymbol}` : ""}`
-        : humanType(type),
+      summary: adding
+        ? `Add ${words || "liquidity"} to ${where}`
+        : `Remove liquidity from ${where}${words ? `, receiving ${words}` : ""}`,
     };
   }
 
-  if (type.endsWith(".MsgExecuteContract")) {
-    const contract = text(message.contract);
-    const action = Object.keys(asRecord(message.msg) ?? {})[0] ?? "";
-    const { words, ...coin } = withCoin(firstCoin(message.funds), "-");
+  if (POOL_REWARDS.test(type)) {
+    const spread = type.endsWith(".MsgCollectSpreadRewards");
+    // The row's amount is everything collected; fees and incentives usually
+    // come in one transaction.
+    const { words: _words, ...coin } = withCoin(incomingFor(context, address, { prefer: nativeDenom }));
     return {
-      kind: action.includes("swap") ? "swap" : "other",
-      title: action ? `Call ${action}` : "Contract call",
-      subtitle: `on ${contract}`,
+      kind: "claim",
+      title: spread ? "Collect pool fees" : "Collect incentives",
+      subtitle: "liquidity rewards",
       ...coin,
+      summary: spread ? "Collect the fees your liquidity earned" : "Collect the incentives your liquidity earned",
+    };
+  }
+
+  if (type.includes("MsgSwap")) {
+    const { words, ...coin } = withCoin(firstCoin(message.token_in ?? message.token_in_maxs), "-");
+    const routes = Array.isArray(message.routes) ? message.routes.map(asRecord) : [];
+    const outDenom = text(routes[routes.length - 1]?.token_out_denom);
+    const outFacts = outDenom ? identityOf(chainId, outDenom) : null;
+    const outSymbol = outFacts?.ticker ?? "";
+    const pools = routes.map((route) => text(route?.pool_id)).filter(Boolean);
+    return {
+      kind: "swap",
+      title: swapTitle(coin.symbol, outSymbol || null),
+      subtitle: pools.length === 1 ? `in pool #${pools[0]}` : pools.length > 1 ? `through ${pools.length} pools` : type,
+      ...coin,
+      summary: words ? `Swap ${words}${outSymbol ? ` for ${outSymbol}` : ""}` : humanType(type),
+    };
+  }
+
+  const call = contractCallOf(message);
+  if (call) {
+    const { contract, args } = call;
+    const where = contractName(contract);
+    const said = contractWords(contract);
+    // Someone else's call: what it did for this account is in the events
+    // (describeTx). Its action name is theirs to choose, so it is not quoted.
+    if (call.sender !== address) {
+      return {
+        kind: "contract",
+        title: "Contract call",
+        subtitle: call.sender ? `by ${call.sender}` : `on ${where}`,
+        ...plain,
+        ...(call.sender ? { from: call.sender } : {}),
+        to: contract,
+        contract,
+        summary: `${call.sender ? shortAddress(call.sender) : "Another account"} called ${said}`,
+      };
+    }
+
+    // A CW20 token is its own contract: `transfer` and `send` move it.
+    const tokenAmount = text(args?.amount);
+    const cw20 = `cw20:${contract}`;
+    const cw20Coin = /^\d+$/.test(tokenAmount) && tokenAmount !== "0" ? { denom: cw20, amount: tokenAmount } : null;
+    const recipient = text(args?.recipient);
+    if (call.action === "transfer" && cw20Coin && recipient) {
+      const { words, ...coin } = withCoin(cw20Coin, "-");
+      return {
+        kind: "sent",
+        title: `Send ${coin.symbol}`,
+        subtitle: `to ${recipient}`,
+        ...coin,
+        from: address,
+        to: recipient,
+        contract,
+        summary: `Send ${words} to ${shortAddress(recipient)}`,
+      };
+    }
+    const target = text(args?.contract);
+    if (call.action === "send" && cw20Coin && target) {
+      const inner = jsonObjectOf(args?.msg);
+      const innerKeys = inner ? Object.keys(inner) : [];
+      const innerSwap = swapOfExecuteMsg(target, inner);
+      const { words, ...coin } = withCoin(cw20Coin, "-");
+      if (innerSwap || (innerKeys.length === 1 && isSwapAction(innerKeys[0] ?? ""))) {
+        const out = swapOutTicker(innerSwap);
+        return {
+          kind: "swap",
+          title: swapTitle(coin.symbol, out),
+          subtitle: `via ${contractName(target)}`,
+          ...coin,
+          to: target,
+          contract: target,
+          summary: `Swap ${words}${out ? ` for ${out}` : ""} through ${contractWords(target)}`,
+        };
+      }
+      return {
+        kind: "contract",
+        title: `Send ${coin.symbol} to a contract`,
+        subtitle: `to ${contractName(target)}`,
+        ...coin,
+        from: address,
+        to: target,
+        contract: target,
+        summary: `Send ${words} to the contract ${contractWords(target)}`,
+      };
+    }
+    if (call.action === "transfer_nft" && recipient) {
+      return {
+        kind: "sent",
+        title: `Send NFT${nftLabel(args?.token_id)}`,
+        subtitle: `to ${recipient}`,
+        ...plain,
+        from: address,
+        to: recipient,
+        contract,
+        summary: `Send NFT${nftLabel(args?.token_id)} from ${said} to ${shortAddress(recipient)}`,
+      };
+    }
+    if (call.action === "send_nft" && target) {
+      return {
+        kind: "contract",
+        title: `Send NFT${nftLabel(args?.token_id)} to a contract`,
+        subtitle: `to ${contractName(target)}`,
+        ...plain,
+        from: address,
+        to: target,
+        contract: target,
+        summary: `Send NFT${nftLabel(args?.token_id)} from ${said} to the contract ${contractWords(target)}`,
+      };
+    }
+
+    const funds = call.funds[0] ?? null;
+    const swap = swapOfExecuteMsg(contract, call.action ? { [call.action]: args ?? {} } : null);
+    if (swap || isSwapAction(call.action)) {
+      const { words, ...coin } = withCoin(funds, "-");
+      const out = swapOutTicker(swap);
+      return {
+        kind: "swap",
+        title: swapTitle(funds ? coin.symbol : "", out),
+        subtitle: `via ${where}`,
+        ...coin,
+        to: contract,
+        contract,
+        summary: `Swap ${words || "tokens"}${out ? ` for ${out}` : ""} through ${said}`,
+      };
+    }
+
+    // Any other action, in the contract's own words. What it attached left
+    // the account; with nothing attached, what contracts paid back came in.
+    const title = call.action
+      ? contractActionWords(call.action)
+      : call.unreadable
+        ? "Private contract call"
+        : "Contract call";
+    if (call.action === "burn" && cw20Coin) {
+      const { words, ...coin } = withCoin(cw20Coin, "-");
+      return {
+        kind: "contract",
+        title: `Burn ${coin.symbol}`,
+        subtitle: `on ${where}`,
+        ...coin,
+        to: contract,
+        contract,
+        summary: `Burn ${words}`,
+      };
+    }
+    if (funds) {
+      const { words, ...coin } = withCoin(funds, "-");
+      return {
+        kind: "contract",
+        title,
+        subtitle: `on ${where}`,
+        ...coin,
+        to: contract,
+        contract,
+        summary: `${title} on ${said}, paying ${words}`,
+      };
+    }
+    const payout = incomingFor(context, address, { contractsOnly: true, ownMessage: true });
+    if (payout) {
+      const { words, ...coin } = withCoin(payout);
+      return {
+        kind: "contract",
+        title,
+        subtitle: `on ${where}`,
+        ...coin,
+        from: payout.sender,
+        to: contract,
+        contract,
+        summary: `${title} on ${said}, receiving ${words}`,
+      };
+    }
+    return {
+      kind: "contract",
+      title,
+      subtitle: `on ${where}`,
+      ...plain,
       to: contract,
       contract,
-      summary: `Call ${action || "a contract"} on ${shortAddress(contract)}${words ? ` with ${words}` : ""}`,
+      summary: `${title} on ${said}`,
+    };
+  }
+
+  if (type.endsWith(".MsgInstantiateContract") || type.endsWith(".MsgInstantiateContract2")) {
+    const codeId = text(message.code_id);
+    const { words, ...coin } = withCoin(firstCoin(message.funds), "-");
+    return {
+      kind: "contract",
+      title: "Create contract",
+      subtitle: codeId ? `from code #${codeId}` : type,
+      ...coin,
+      summary: `Create a contract${codeId ? ` from code #${codeId}` : ""}${words ? `, paying ${words}` : ""}`,
+    };
+  }
+
+  if (type.endsWith(".MsgStoreCode") || type.endsWith(".MsgStoreAndInstantiateContract")) {
+    return { kind: "contract", title: "Upload contract code", subtitle: type, ...plain, summary: "Upload contract code" };
+  }
+
+  if (type.endsWith(".MsgMigrateContract")) {
+    const contract = text(message.contract);
+    const codeId = text(message.code_id);
+    return {
+      kind: "contract",
+      title: "Upgrade contract",
+      subtitle: `${contract ? `${contract}` : ""}${codeId ? ` to code #${codeId}` : ""}`.trim() || type,
+      ...plain,
+      ...(contract ? { to: contract, contract } : {}),
+      summary: `Upgrade ${contract ? shortAddress(contract) : "a contract"}${codeId ? ` to code #${codeId}` : ""}`,
+    };
+  }
+
+  if (type.endsWith(".MsgUpdateAdmin") || type.endsWith(".MsgClearAdmin")) {
+    const contract = text(message.contract);
+    const clear = type.endsWith(".MsgClearAdmin");
+    return {
+      kind: "contract",
+      title: clear ? "Remove contract admin" : "Change contract admin",
+      subtitle: contract ? `on ${contract}` : type,
+      ...plain,
+      ...(contract ? { to: contract, contract } : {}),
+      summary: `${clear ? "Remove the admin of" : "Change the admin of"} ${contract ? shortAddress(contract) : "a contract"}`,
     };
   }
 
@@ -1106,11 +1454,13 @@ export function describeMessage(
 
   if (type.endsWith(".MsgWithdrawDelegatorReward")) {
     const validator = text(message.validator_address);
+    // The reward is only in the events: everything the claim paid this account.
+    const { words: _words, ...coin } = withCoin(incomingFor(context, address, { prefer: nativeDenom }));
     return {
       kind: "claim",
       title: "Claim rewards",
       subtitle: validator,
-      ...plain,
+      ...coin,
       from: validator,
       summary: `Claim staking rewards from ${shortAddress(validator)}`,
     };
@@ -1131,6 +1481,110 @@ export function describeMessage(
   }
 
   return { kind: "other", title: humanType(type), subtitle: type, ...plain, summary: humanType(type) };
+}
+
+/** What one transaction means for an account: its history row, and the detail's headline. */
+export interface TxDescription extends DescribedMessage {
+  /** Short protobuf name of the message the row is about, e.g. `MsgUpdateClient`. */
+  messageType: string;
+}
+
+/** The messages of a tx search row or a `/txs/{hash}` body. */
+function messagesOf(body: unknown): Record<string, unknown>[] {
+  const root = asRecord(body);
+  const response = asRecord(root?.tx_response) ?? root;
+  const tx = asRecord(root?.tx) ?? asRecord(response?.tx);
+  const messages = asRecord(tx?.body)?.messages;
+  return (Array.isArray(messages) ? messages : [])
+    .map(asRecord)
+    .filter((message): message is Record<string, unknown> => message !== null);
+}
+
+/** Everything {@link describeMessage} may read about the transaction around `message`. */
+function txContext(
+  body: unknown,
+  messages: readonly Record<string, unknown>[],
+  feeRecipients?: SwapFeeRecipients,
+): Omit<MessageContext, "msgIndex"> {
+  const contracts = contractAddressesOf(body);
+  for (const message of messages) {
+    const contract = text(message.contract);
+    if (contract) contracts.add(contract);
+  }
+  return {
+    swapTx: isSwapTx(messages),
+    ...(feeRecipients ? { feeRecipients } : {}),
+    transfers: readTxTransfers(body),
+    contracts,
+  };
+}
+
+/**
+ * Read one transaction for `address`: the message it is about, put into words
+ * with the coins its events show moving.
+ *
+ * When someone else signed it (a relayer, a keeper settling a contract, a
+ * contract's owner) and no message names this account as the recipient, the
+ * row says what reached the account instead: a swap's output paid by a known
+ * swap contract, a payout from a contract, or a plain receipt. That is how a
+ * Skip swap arriving through ibc-hooks, or a savings circle paying out, shows
+ * as money received rather than as a relayer's "Update Client" or someone
+ * else's "Call tick".
+ */
+export function describeTx(
+  body: unknown,
+  address: string,
+  chainId: string,
+  feeRecipients?: SwapFeeRecipients,
+): TxDescription | null {
+  const messages = messagesOf(body);
+  const message = pickMessage(messages, address);
+  if (!message) return null;
+  const shared = txContext(body, messages, feeRecipients);
+  const described = describeMessage(message, address, chainId, {
+    ...shared,
+    msgIndex: messages.indexOf(message),
+  });
+  const messageType = shortTypeName(typeUrlOf(message));
+  const arriving =
+    described.kind === "received" ||
+    (described.kind === "ibc" && described.amount !== undefined && !described.amount.startsWith("-"));
+  if (arriving || messages.some((each) => signedBy(each, address))) return { ...described, messageType };
+
+  const coin = incomingFor(shared, address, {});
+  if (!coin) return { ...described, messageType };
+  const known = KNOWN_CONTRACTS.get(coin.sender);
+  const fromContract = known !== undefined || (shared.contracts?.has(coin.sender) ?? false);
+  const { words, ...fields } = coinOf(coin.amount, coin.denom, identityOf(chainId, coin.denom), "");
+  const sender = coin.sender;
+  const common = { ...fields, from: sender, to: address, messageType };
+  if (known?.swap) {
+    return {
+      kind: "swap",
+      title: `Receive ${fields.symbol} from a swap`,
+      subtitle: `via ${known.name}`,
+      ...common,
+      contract: sender,
+      summary: `Receive ${words}, the output of a swap through ${known.name}`,
+    };
+  }
+  if (fromContract) {
+    return {
+      kind: "contract",
+      title: `Receive ${fields.symbol} from a contract`,
+      subtitle: `from ${sender}`,
+      ...common,
+      contract: sender,
+      summary: `Receive ${words} from the contract ${shortAddress(sender)}`,
+    };
+  }
+  return {
+    kind: "received",
+    title: `Receive ${fields.symbol}`,
+    subtitle: `from ${sender}`,
+    ...common,
+    summary: `Receive ${words} from ${shortAddress(sender)}`,
+  };
 }
 
 /** How long a history read waits for the stored token facts before naming coins without them. */
@@ -1160,6 +1614,9 @@ interface TxSearchResponse {
     code?: number;
     timestamp?: string;
     tx?: { body?: { messages?: Array<Record<string, unknown>> } };
+    /** Read by lib/tx-events.ts: per-message events (SDK ≤ 0.47) or flat ones. */
+    logs?: unknown;
+    events?: unknown;
   }>;
 }
 
@@ -1223,11 +1680,8 @@ export async function fetchActivity(
       const hash = tx.txhash ?? "";
       if (!hash || seen.has(hash)) continue;
       seen.add(hash);
-      const messages = (tx.tx?.body?.messages ?? []).filter(
-        (message): message is Record<string, unknown> => asRecord(message) !== null,
-      );
-      const message = pickMessage(messages, address);
-      if (!message) continue;
+      const description = describeTx(tx, address, chainId);
+      if (!description) continue;
       const {
         summary: _summary,
         channel: _channel,
@@ -1235,13 +1689,12 @@ export async function fetchActivity(
         proposalId: _proposalId,
         vote: _vote,
         ...described
-      } = describeMessage(message, address, chainId, { swapTx: isSwapTx(messages) });
+      } = description;
       items.push({
         chainId,
         hash,
         timestamp: tx.timestamp ? Date.parse(tx.timestamp) : 0,
         success: (tx.code ?? 0) === 0,
-        messageType: shortTypeName(typeUrlOf(message)),
         ...described,
       });
     }
@@ -1444,6 +1897,12 @@ export interface TxDetailInfo {
   }>;
   /** IBC packets the transaction sent, to follow them across chains. */
   packets: ExtractedPacket[];
+  /**
+   * What the transaction means for the account, the way its history row says
+   * it ({@link describeTx}): a payout another account signed reads as the
+   * payout here too, not as their call.
+   */
+  headline: Pick<TxDescription, "kind" | "title" | "subtitle" | "from" | "to" | "contract" | "messageType"> | null;
 }
 
 /** Long enough for any chain error worth reading; the raw log can run to pages. */
@@ -1473,10 +1932,8 @@ export function parseTxDetail(
   const messages = (Array.isArray(txBody?.messages) ? txBody.messages : [])
     .map(asRecord)
     .filter((message): message is Record<string, unknown> => message !== null);
-  const context: MessageContext = {
-    swapTx: isSwapTx(messages),
-    ...(feeRecipients ? { feeRecipients } : {}),
-  };
+  const context = txContext(body, messages, feeRecipients);
+  const row = describeTx(body, address, chainId, feeRecipients);
 
   return {
     chainId,
@@ -1495,8 +1952,8 @@ export function parseTxDetail(
       .map((coin) => ({ ...coin, ...coinDisplay(chainId, coin.denom) })),
     gasWanted: text(response.gas_wanted) || null,
     gasUsed: text(response.gas_used) || null,
-    messages: messages.map((message) => {
-      const described = describeMessage(message, address, chainId, context);
+    messages: messages.map((message, msgIndex) => {
+      const described = describeMessage(message, address, chainId, { ...context, msgIndex });
       return {
         type: shortTypeName(typeUrlOf(message)),
         summary: described.summary,
@@ -1512,6 +1969,17 @@ export function parseTxDetail(
     }),
     // A failed transaction sends nothing, whatever its messages asked for.
     packets: code === 0 ? [...extractPacketsFromTx(body)] : [],
+    headline: row
+      ? {
+          kind: row.kind,
+          title: row.title,
+          subtitle: row.subtitle,
+          messageType: row.messageType,
+          ...(row.from ? { from: row.from } : {}),
+          ...(row.to ? { to: row.to } : {}),
+          ...(row.contract ? { contract: row.contract } : {}),
+        }
+      : null,
   };
 }
 
