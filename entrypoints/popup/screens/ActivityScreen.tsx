@@ -22,7 +22,7 @@ import {
   type ActivityAmount,
   type ActivityItem,
 } from "../../../lib/chain-queries";
-import { shortAddress } from "../../../lib/format";
+import { shortAddressesIn } from "../../../lib/format";
 import { SWAP_ENABLED, withoutSwap } from "../../../lib/features";
 import { routeOutcome, type RouteOutcome, type TrackedRoute } from "../../../lib/packet-tracking";
 import {
@@ -110,12 +110,6 @@ function sameHash(a: string, b: string): boolean {
   return a.toUpperCase() === b.toUpperCase();
 }
 
-/** A bech32 address in a subtitle (`to osmo1…`), shown short so the time after it stays in view. */
-const ADDRESS_WORD = /\b[a-z][a-z0-9]*1[02-9ac-hj-np-z]{20,}\b/g;
-
-function rowSubtitle(item: ActivityItem): string {
-  return item.subtitle.replace(ADDRESS_WORD, (address) => shortAddress(address));
-}
 
 /**
  * A history amount whose unit is never cut short. The figure, the `base
@@ -172,7 +166,7 @@ function Row({
           {item.title}
         </span>
         <span className="mt-0.5 block truncate font-mono text-[9.5px] text-fg-dim" title={item.subtitle}>
-          {rowSubtitle(item)} · {clockLabel(item.timestamp)}
+          {shortAddressesIn(item.subtitle)} · {clockLabel(item.timestamp)}
         </span>
       </span>
       <span className="flex max-w-[46%] shrink-0 flex-col items-end text-right">
