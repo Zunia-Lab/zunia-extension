@@ -17,7 +17,15 @@ import { SWAP_ENABLED } from "../../../lib/features";
 import { groupedSubtitle, homeAssets, listAmount, type HomeAsset } from "../../../lib/home-assets";
 import type { PriceMap, SpotPrice } from "../../../lib/prices";
 import { toWholeCoins } from "../../../lib/portfolio";
-import { NO_VALUE, formatFiat, formatFiatPrice, relativeTime, shortAddress, shortDenom } from "../../../lib/format";
+import {
+  NO_VALUE,
+  formatFiat,
+  formatFiatPrice,
+  relativeTime,
+  shortAddress,
+  shortAddressesIn,
+  shortDenom,
+} from "../../../lib/format";
 import { formatTokenAmount } from "../../../lib/token-amount";
 import { isUserAddedChain, type TokenIdentity } from "../../../lib/token-identity";
 import type { ChainAccountView } from "../hooks/useChainAccounts";
@@ -36,6 +44,8 @@ import {
   IconSend,
   IconStake,
   IconSwap,
+  IconTrendDown,
+  IconTrendUp,
 } from "./icons";
 import { nftChainSupport } from "../../../lib/nft";
 import { ActivityBadge } from "../components/ActivityBadge";
@@ -630,12 +640,18 @@ export function ChainDetailScreen({
                 </span>
                 <span
                   className={cn(
-                    "font-mono text-[9.5px] tabular-nums",
+                    "flex items-center gap-[3px] font-mono text-[9.5px] tabular-nums",
                     price.change24h >= 0 ? "text-[var(--z-success)]" : "text-[var(--z-danger)]",
                   )}
                 >
-                  {price.change24h >= 0 ? "▲" : "▼"} {Math.abs(price.change24h).toFixed(1)}%
-                  {price.source ? <span className="ml-1 text-fg-dim">· {price.source.name}</span> : null}
+                  {/* The icon carries the direction, so the figure has no sign. */}
+                  {price.change24h >= 0 ? (
+                    <IconTrendUp width={11} height={11} strokeWidth={2.4} />
+                  ) : (
+                    <IconTrendDown width={11} height={11} strokeWidth={2.4} />
+                  )}
+                  {Math.abs(price.change24h).toFixed(1)}%
+                  {price.source ? <span className="ml-0.5 text-fg-dim">· {price.source.name}</span> : null}
                 </span>
               </a>
             ) : null}
@@ -758,7 +774,7 @@ export function ChainDetailScreen({
                         {item.title}
                       </span>
                       <span className="mt-[2px] flex min-w-0 font-mono text-[8.5px] text-fg-dim">
-                        <span className="truncate">{item.subtitle}</span>
+                        <span className="truncate">{shortAddressesIn(item.subtitle)}</span>
                         <span className="shrink-0 whitespace-pre"> · {relativeTime(item.timestamp)}</span>
                       </span>
                     </span>
