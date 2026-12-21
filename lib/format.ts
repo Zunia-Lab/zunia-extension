@@ -179,6 +179,14 @@ export function shortAddress(address: string): string {
   return address.length > 22 ? `${address.slice(0, 12)}…${address.slice(-6)}` : address;
 }
 
+/** A bech32 address inside a sentence. Prefixes may contain `_` (`addr_safro`). */
+const ADDRESS_WORD = /\b[a-z][a-z0-9_]*1[02-9ac-hj-np-z]{20,}\b/g;
+
+/** [text] with every long address in it shortened (`to osmo1…`), so what follows stays in view. */
+export function shortAddressesIn(text: string): string {
+  return text.replace(ADDRESS_WORD, (address) => shortAddress(address));
+}
+
 /** Placeholder used everywhere a real number is not available yet. */
 export const NO_VALUE = "-";
 

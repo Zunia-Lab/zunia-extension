@@ -172,6 +172,26 @@ export function IconChevronDown(props: SVGProps<SVGSVGElement>) {
   );
 }
 
+/** Price up over the day. */
+export function IconTrendUp(props: SVGProps<SVGSVGElement>) {
+  return (
+    <IconBase {...props}>
+      <polyline points="22 7 13.5 15.5 8.5 10.5 2 17" />
+      <polyline points="16 7 22 7 22 13" />
+    </IconBase>
+  );
+}
+
+/** Price down over the day. */
+export function IconTrendDown(props: SVGProps<SVGSVGElement>) {
+  return (
+    <IconBase {...props}>
+      <polyline points="22 17 13.5 8.5 8.5 13.5 2 7" />
+      <polyline points="16 17 22 17 22 11" />
+    </IconBase>
+  );
+}
+
 export function IconChevronRight(props: SVGProps<SVGSVGElement>) {
   return (
     <IconBase {...props}>
