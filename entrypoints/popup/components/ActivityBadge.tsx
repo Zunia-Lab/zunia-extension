@@ -1,4 +1,5 @@
 import {
+  ActivityIcon,
   activityPresentation,
   cn,
   messageActivityGlyph,
@@ -26,7 +27,7 @@ const TONE_CLASS: Record<ActivityTone, string> = {
 };
 
 /**
- * The round glyph at the start of a history row. Named for screen readers
+ * The round icon at the start of a history row. Named for screen readers
  * unless `decorative`, when the row text already says what happened.
  */
 export function ActivityBadge({
@@ -44,23 +45,23 @@ export function ActivityBadge({
   className?: string;
 }) {
   const presentation = activityPresentation(kind, success);
-  // A send, swap, or stake already has its own mark. The type glyph fills the
-  // blank circle used for everything else, including types we do not describe.
+  // A send, swap, or stake already has its own icon. The message type's icon
+  // fills the circle used for everything else, including types we do not describe.
   const typed =
     success && presentation.kind === "other" ? messageActivityGlyph(messageType) : null;
   const tone = typed?.tone ?? presentation.tone;
-  const icon = typed?.icon ?? presentation.icon;
+  const iconName = typed?.iconName ?? presentation.iconName;
   const label = typed?.label ?? presentation.label;
   return (
     <span
       className={cn(
-        "flex size-8 shrink-0 items-center justify-center rounded-full border text-[15px] font-semibold leading-none",
+        "flex size-8 shrink-0 items-center justify-center rounded-full border leading-none",
         TONE_CLASS[tone],
         className,
       )}
       {...(decorative ? { "aria-hidden": true } : { role: "img", "aria-label": label })}
     >
-      {icon}
+      <ActivityIcon name={iconName} size={16} />
     </span>
   );
 }

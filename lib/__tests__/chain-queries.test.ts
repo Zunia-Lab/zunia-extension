@@ -382,7 +382,8 @@ describe("a swap's Zunia fee in the history", () => {
     const detail = parseTxDetail(body([swapCall, send(ME, OSMO_TREASURY, "uosmo", "315000")]), "osmosis-1", ME, FEES);
     expect(detail?.memo).toBe("Swap OSMO to ATOM · by Zunia-wallet");
     expect(detail?.messages.map((message) => [message.type, message.kind, message.title])).toEqual([
-      ["MsgExecuteContract", "swap", "Call osmosis_swap"],
+      // The output is spelled `uatom`, which nothing lists on Osmosis, so it is not named.
+      ["MsgExecuteContract", "swap", "Swap OSMO"],
       ["MsgSend", "sent", "Zunia fee"],
     ]);
     expect(detail?.messages[1]?.summary).toBe(`Zunia fee: 0.315 OSMO to ${short(OSMO_TREASURY)}`);
@@ -393,7 +394,8 @@ describe("a swap's Zunia fee in the history", () => {
       HUB_SENDER,
       FEES,
     );
-    expect(hub?.messages.map((message) => message.title)).toEqual(["Send ATOM over IBC", "Zunia fee"]);
+    expect(hub?.messages.map((message) => message.title)).toEqual(["Swap ATOM", "Zunia fee"]);
+    expect(hub?.messages[0]?.kind).toBe("swap");
     // The same send with no swap beside it stays a send.
     const plain = parseTxDetail(body([send(ME, OSMO_TREASURY, "uosmo", "315000")]), "osmosis-1", ME, FEES);
     expect(plain?.messages[0]?.title).toBe("Send OSMO");

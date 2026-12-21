@@ -229,6 +229,8 @@ function KindEyebrow(kind: ActivityKind, title: string): string {
       return "Rewards";
     case "governance":
       return "Governance";
+    case "contract":
+      return title.startsWith("Receive") ? "Contract payout" : "Contract";
     default:
       return title;
   }
@@ -334,11 +336,15 @@ export function TxDetailScreen({
   const amount = activityAmount(item, "confirm", { balances });
   const amountClass = activityAmountClass(item.kind, item.success, item.amount);
 
+  // The row's own reading of the transaction (describeTx), so a payout someone
+  // else signed reads as the payout here too, not as their call.
+  const headline = detail?.headline ?? null;
   const primary =
-    detail?.messages.find((message) => message.kind === item.kind) ??
+    detail?.messages.find((message) => message.kind === (headline?.kind ?? item.kind)) ??
     detail?.messages[0];
-  const from = primary?.from ?? item.from;
-  const to = primary?.to ?? item.to;
+  const from = headline?.from ?? primary?.from ?? item.from;
+  const to = headline?.to ?? primary?.to ?? item.to;
+  const contract = headline ? headline.contract : primary?.contract;
   const fallbackPeers = addressesIn(
     item.subtitle,
     ...(detail?.messages.map((message) => message.summary) ?? []),
@@ -370,8 +376,9 @@ export function TxDetailScreen({
       : status === "Pending"
         ? "warning"
         : "success";
-  const kind = primary?.kind ?? item.kind;
-  const eyebrow = KindEyebrow(kind, primary?.title ?? item.title);
+  const kind = headline?.kind ?? primary?.kind ?? item.kind;
+  const title = headline?.title ?? primary?.title ?? item.title;
+  const eyebrow = KindEyebrow(kind, title);
   const extraMessages = (detail?.messages ?? []).filter((message) => message !== primary);
 
   return (
@@ -381,7 +388,7 @@ export function TxDetailScreen({
       right={
         <ActivityBadge
           kind={kind}
-          messageType={primary?.type ?? item.messageType}
+          messageType={headline?.messageType ?? primary?.type ?? item.messageType}
           success={item.success}
         />
       }
@@ -425,7 +432,7 @@ export function TxDetailScreen({
             )}
             <span className="min-w-0 flex-1">
               <span className="block text-[13.5px] font-semibold leading-snug tracking-tight text-fg [overflow-wrap:anywhere]">
-                {primary?.title ?? item.title}
+                {title}
               </span>
               <span className="mt-0.5 block font-mono text-[10px] leading-snug text-fg-dim [overflow-wrap:anywhere]">
                 {identity ? tokenText(identity, "row") : (chain?.chainName ?? item.chainId)}
@@ -459,9 +466,9 @@ export function TxDetailScreen({
               Channel {primary.channel}
             </p>
           ) : null}
-          {primary?.contract ? (
+          {contract ? (
             <p className="mt-2 font-mono text-[11px] text-fg-muted">
-              Contract call
+              {contract === from ? "Paid by a contract" : "Contract call"}
             </p>
           ) : null}
           {detail?.timestamp || item.timestamp ? (
@@ -473,7 +480,13 @@ export function TxDetailScreen({
 
         {from ? (
           <CopyBlock
-            label={kind === "staking" || kind === "claim" ? "Validator" : "From"}
+            label={
+              kind === "staking" || kind === "claim"
+                ? "Validator"
+                : contract && from === contract
+                  ? "Contract"
+                  : "From"
+            }
             value={from}
             onCopy={(value) => void copy(value, "Address copied")}
           />
@@ -485,7 +498,7 @@ export function TxDetailScreen({
                 ? from
                   ? "To validator"
                   : "Validator"
-                : primary?.contract
+                : contract && to === contract
                   ? "Contract"
                   : "To"
             }

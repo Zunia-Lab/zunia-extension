@@ -52,6 +52,7 @@ const FILTERS = withoutSwap([
   { id: "staking", label: "Staking" },
   { id: "claim", label: "Claim" },
   { id: "governance", label: "Gov" },
+  { id: "contract", label: "Contracts" },
   { id: "swap", label: "Swap" },
 ] as const);
 
@@ -69,11 +70,16 @@ function matchesFilter(item: ActivityItem, filter: FilterId): boolean {
       return true;
     case "staking":
       return item.kind === "staking" || item.kind === "claim";
-    // A transfer over IBC is still a send or a receipt.
+    // A transfer over IBC is still a send or a receipt, and a contract's
+    // payout is money received.
     case "sent":
       return item.kind === "sent" || (item.kind === "ibc" && isOutgoing(item));
     case "received":
-      return item.kind === "received" || (item.kind === "ibc" && !isOutgoing(item));
+      return (
+        item.kind === "received" ||
+        (item.kind === "ibc" && !isOutgoing(item)) ||
+        (item.kind === "contract" && item.amount !== undefined && !isOutgoing(item))
+      );
     default:
       return item.kind === filter;
   }
